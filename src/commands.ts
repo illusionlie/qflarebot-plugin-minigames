@@ -15,6 +15,7 @@ import {
   getGame,
   latestGame,
   startBlackjack,
+  type StartResult,
 } from './store.js'
 import { checkIn, getBalance, getLastCheckin } from './chips.js'
 import { renderBlackjack, renderHelp } from './render.js'
@@ -62,10 +63,16 @@ function parseBet(text: string): number | undefined {
   return Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
 
-function startProblem(reason: string, balance?: number): string {
+function startProblem(
+  reason: Extract<StartResult, { ok: false }>['reason'],
+  balance?: number,
+  retryAfterMs?: number,
+): string {
   switch (reason) {
     case 'busy':
       return '本群已经有一桌 21 点正在进行，请先等它结束，或用 /21点 状态 查看。'
+    case 'cooldown':
+      return `本群局间冷却中，请等待 ${formatWait(retryAfterMs ?? 0)} 后再开下一局。`
     case 'insufficient':
       return `筹码不足：当前余额 ${balance ?? 0}。先发 /签到，或等下一局再试。`
     case 'invalid_bet':
@@ -110,7 +117,13 @@ export function startCommand(input: CommandInput<Config>): Promise<OutgoingMessa
       { groupId, userId: session.userId, userName: session.userName, bet },
       now,
     )
-    if (!result.ok) return startProblem(result.reason, result.balance)
+    if (!result.ok) {
+      return startProblem(
+        result.reason,
+        'balance' in result ? result.balance : undefined,
+        'retryAfterMs' in result ? result.retryAfterMs : undefined,
+      )
+    }
 
     return renderBlackjack(result.game, {
       now,

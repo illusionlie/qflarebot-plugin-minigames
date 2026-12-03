@@ -1,6 +1,6 @@
 import { button, keyboard, type Button, type OutgoingMessage } from '@qqbot/sdk'
 import { canDouble, outcomeLabel, type BlackjackAction } from './blackjack.js'
-import { formatCard, formatHand, handValue } from './cards.js'
+import { formatCard, handValue } from './cards.js'
 import type { Config } from './config.js'
 import type { Game } from './store.js'
 
@@ -29,9 +29,62 @@ export function escapeMarkdown(value: string): string {
   return value.replace(/([\\`*_[\]()#+\-.!>|~])/g, '\\$1').replace(/\s+/g, ' ').trim()
 }
 
+function displayWidth(value: string): number {
+  let width = 0
+  for (const char of value) {
+    const codePoint = char.codePointAt(0)!
+    width +=
+      codePoint >= 0x1100 &&
+      (codePoint <= 0x115f ||
+        codePoint === 0x2329 ||
+        codePoint === 0x232a ||
+        (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
+        (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+        (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+        (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
+        (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
+        (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+        (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+        (codePoint >= 0x1f300 && codePoint <= 0x1faff) ||
+        (codePoint >= 0x20000 && codePoint <= 0x3fffd))
+      ? 2
+      : 1
+  }
+  return width
+}
+
+/** 用全角空格补齐显示宽度，避免 QQ 折叠连续半角空格。 */
+function padDisplay(value: string, width: number): string {
+  const missing = Math.max(0, width - displayWidth(value))
+  return `${value}${'　'.repeat(Math.floor(missing / 2))}${' '.repeat(missing % 2)}`
+}
+
 function scoreText(cards: Parameters<typeof handValue>[0]): string {
   const { total, soft } = handValue(cards)
   return soft && total <= 21 ? `软 ${total}` : `${total} 点`
+}
+
+function cardTable(game: Game, dealerHidden: boolean): string[] {
+  const dealerCards = dealerHidden
+    ? [formatCard(game.state.dealer[0]!), '??']
+    : game.state.dealer.map(formatCard)
+  const dealerHand = dealerCards.join('　')
+  const playerHand = game.state.player.map(formatCard).join('　')
+  const dealerScore = dealerHidden
+    ? `明牌 ${handValue([game.state.dealer[0]!]).total} 点`
+    : scoreText(game.state.dealer)
+  const playerScore = scoreText(game.state.player)
+  const labelWidth = 6
+  const handWidth = Math.max(displayWidth(dealerHand), displayWidth(playerHand))
+  const scoreWidth = Math.max(displayWidth(dealerScore), displayWidth(playerScore))
+  const row = (label: string, hand: string, score: string) =>
+    `${padDisplay(label, labelWidth)}${padDisplay(hand, handWidth)}　${score}`
+
+  return [
+    row('庄家', dealerHand, dealerScore),
+    '─'.repeat(labelWidth + handWidth + 2 + scoreWidth),
+    row('你', playerHand, playerScore),
+  ]
 }
 
 function countdown(ms: number): string {
@@ -73,43 +126,78 @@ function resultLine(game: Game): string {
   }
 }
 
-export function renderBlackjack(game: Game, options: RenderOptions): OutgoingMessage {
+function renderContent(game: Game, options: RenderOptions): { text: string; markdown: string } {
   const playing = game.status === 'playing'
-  const player = game.state.player
-  const dealer = game.state.dealer
-  const dealerHidden = playing && dealer.length > 1
-  const lines = [
-    playing ? '🎴 21点 · 进行中' : `🏁 21点 · ${outcomeLabel(game.result ?? 'loss')}`,
-    `👤 ${escapeMarkdown(game.user_name || game.user_id)} · 牌局 ${game.game_id.slice(0, 8)}`,
-    '',
-    `🃏 你的牌：${formatHand(player)} — ${scoreText(player)}`,
-    dealerHidden
-      ? `🂠 庄家：${formatCard(dealer[0]!)}  ?? — 明牌 ${handValue([dealer[0]!]).total} 点`
-      : `🂠 庄家：${formatHand(dealer)} — ${scoreText(dealer)}`,
-    '',
-    game.chips_enabled
-      ? `💰 下注：${game.bet}${game.extra_charged ? '（已加倍）' : ''}`
-      : `🆓 免费局（不消耗筹码）${game.state.doubled ? ' · 已加倍' : ''}`,
-  ]
+  const dealerHidden = playing && game.state.dealer.length > 1
+  const title = playing ? '🎴 21点 · 进行中' : `🏁 21点 · ${outcomeLabel(game.result ?? 'loss')}`
+  const plainPlayer = (game.user_name || game.user_id).replace(/\s+/g, ' ').trim()
+  const table = cardTable(game, dealerHidden)
+  const textDetails: string[] = []
+  const markdownDetails: string[] = []
+  const addDetail = (label: string, value: string) => {
+    textDetails.push(`${label}：${value}`)
+    markdownDetails.push(`**${label}**　${value}`)
+  }
 
-  if (options.balance !== undefined) lines.push(`🎟️ 你的余额：${options.balance}`)
-  if (playing) lines.push(`⏳ 剩余时间：${countdown(game.expires_at - options.now)}`)
-  if (!playing) lines.push(resultLine(game))
+  if (game.chips_enabled) {
+    addDetail('💰 下注', `${game.bet}${game.extra_charged ? '（已加倍）' : ''}`)
+  } else if (game.state.doubled) {
+    addDetail('🃏 状态', '已加倍')
+  }
+  if (options.balance !== undefined && options.chipsCurrentlyEnabled !== false) {
+    addDetail('🎟️ 你的余额', String(options.balance))
+  }
+  if (playing) {
+    addDetail('⏳ 剩余时间', countdown(game.expires_at - options.now))
+  } else {
+    const result = resultLine(game)
+    if (result) {
+      textDetails.push(result)
+      markdownDetails.push(`**${result}**`)
+    }
+  }
 
   const notes: string[] = []
   if (options.note) notes.push(options.note)
   if (game.chips_enabled && options.chipsCurrentlyEnabled === false) {
     notes.push('筹码系统当前已关闭，本局仍按开局时的原注结算。')
   }
-  if (notes.length) lines.push('', ...notes.map((note) => `> ${note}`))
 
-  if (!playing || !options.interactive) return { text: lines.join('\n') }
+  const text = [
+    title,
+    `👤 ${plainPlayer}`,
+    '',
+    '🃏 牌面',
+    ...table,
+    ...(textDetails.length ? ['', ...textDetails] : []),
+    ...(notes.length ? ['', ...notes.map((note) => `📌 ${note}`)] : []),
+  ].join('\n')
+  const markdown = [
+    `## ${title}`,
+    '',
+    `**玩家**　${escapeMarkdown(plainPlayer)}`,
+    '',
+    '**牌面**',
+    ...table,
+    ...(markdownDetails.length ? ['', ...markdownDetails] : []),
+    ...(notes.length ? ['', ...notes.map((note) => `> ${escapeMarkdown(note)}`)] : []),
+  ].join('\n')
+
+  return { text, markdown }
+}
+
+export function renderBlackjack(game: Game, options: RenderOptions): OutgoingMessage {
+  const playing = game.status === 'playing'
+  const content = renderContent(game, options)
+  const message = { text: content.text, markdown: { content: content.markdown } }
+
+  if (!playing || !options.interactive) return message
 
   const buttons = [actionButton(game, 'hit'), actionButton(game, 'stand')]
   const canAffordDouble = !game.chips_enabled || (options.balance ?? 0) >= game.bet
   if (canDouble(game.state) && canAffordDouble) buttons.push(actionButton(game, 'double'))
 
-  return { text: lines.join('\n'), keyboard: keyboard([buttons]) }
+  return { ...message, keyboard: keyboard([buttons]) }
 }
 
 export function renderHelp(config: Config): string {
@@ -127,6 +215,7 @@ export function renderHelp(config: Config): string {
       ? `下注范围 ${config.blackjack_min_bet}–${config.blackjack_max_bet}，默认 ${config.blackjack_default_bet}`
       : '当前所有新游戏免费，只看输赢',
     `🕒 牌局 ${Math.round(config.blackjack_timeout_seconds / 60)} 分钟无操作判负`,
+    `🕒 局间冷却：${config.blackjack_cooldown_seconds} 秒（全群）`,
     '',
     '21点规则：',
     '· 要牌 / 停牌 / 起手加倍；加倍只补一张并自动停牌',

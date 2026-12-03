@@ -5,7 +5,7 @@ import { dealBlackjack, initialOutcome } from '../src/blackjack.js'
 import type { RandomSource } from '../src/cards.js'
 import { defaultConfig, type Config } from '../src/config.js'
 import plugin from '../src/index.js'
-import { getActiveGame, initSchema, startBlackjack } from '../src/store.js'
+import { applyBlackjackAction, getActiveGame, initSchema, startBlackjack } from '../src/store.js'
 import { createSqliteDb, type SqliteTestDB } from './sqlite.js'
 
 function textOf(message: OutgoingMessage | undefined): string {
@@ -85,7 +85,8 @@ describe('minigames commands and buttons', () => {
     const config = { ...defaultConfig, chips_enabled: false }
     const result = await runCommand(plugin, '21点', '999', { session: session(), ctx: options(config) })
     expect(textOf(result.replies[0])).toContain('21点')
-    expect(textOf(result.replies[0])).toContain('免费局')
+    expect(textOf(result.replies[0])).not.toContain('免费局')
+    expect(textOf(result.replies[0])).not.toContain('你的余额')
     expect(await harness.db.all('SELECT * FROM {chip_ledger}')).toEqual([])
   })
 
@@ -96,6 +97,33 @@ describe('minigames commands and buttons', () => {
     const help = await runCommand(plugin, '小游戏帮助', '', { session: session(), ctx: options() })
     expect(textOf(help.replies[0])).toContain('/21点')
     expect(textOf(help.replies[0])).toContain('/签到')
+  })
+
+  it('牌局结束后命令提示全群局间冷却', async () => {
+    const config = { ...defaultConfig, chips_enabled: false, blackjack_cooldown_seconds: 10 }
+    const now = Date.now()
+    const started = await startBlackjack(
+      harness.db,
+      config,
+      { groupId: 'G1', userId: 'U1', userName: '测试玩家' },
+      now,
+      nonNaturalRandom(),
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok || started.game.status !== 'playing') throw new Error('测试牌局未开始')
+
+    const finished = await applyBlackjackAction(harness.db, config, {
+      groupId: 'G1',
+      userId: 'U1',
+      gameId: started.game.game_id,
+      expectedVersion: started.game.version,
+      action: 'stand',
+    }, now + 1)
+    expect(finished.ok).toBe(true)
+
+    const next = await runCommand(plugin, '21点', '', { session: session(), ctx: options(config) })
+    expect(textOf(next.replies[0])).toContain('局间冷却')
+    expect(textOf(next.replies[0])).toContain('10 秒')
   })
 
   it('按钮校验群内开局者，旧版本按钮只展示结果不再结算', async () => {

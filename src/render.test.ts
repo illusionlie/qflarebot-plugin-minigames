@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Card } from './cards.js'
-import { escapeMarkdown, renderBlackjack } from './render.js'
+import { defaultConfig } from './config.js'
+import { escapeMarkdown, renderBlackjack, renderHelp } from './render.js'
 import type { Game } from './store.js'
 
 const NOW = 1_700_000_000_000
@@ -19,6 +20,7 @@ function makeGame(overrides: Partial<Game> = {}): Game {
     chips_enabled: true,
     extra_charged: false,
     timeout_seconds: 300,
+    cooldown_seconds: 10,
     result: null,
     payout: 0,
     created_at: NOW - 60_000,
@@ -42,10 +44,9 @@ describe('renderBlackjack', () => {
     expect(typeof message).not.toBe('string')
     if (typeof message === 'string') return
 
-    expect(message.text).toContain('A♠ 9♦')
-    expect(message.text).toContain('K♥  ??')
+    expect(message.text).toContain('你　　A♠　9♦　软 20')
+    expect(message.text).toContain('庄家　K♥　??　明牌 10 点')
     expect(message.text).not.toContain('7♣')
-    expect(message.text).toContain('软 20')
     expect(message.text).toContain('04:50')
     expect(message.keyboard?.content?.rows[0]?.buttons.map((item) => item.id)).toEqual([
       'bj_hit',
@@ -55,7 +56,67 @@ describe('renderBlackjack', () => {
     for (const item of message.keyboard?.content?.rows[0]?.buttons ?? []) {
       expect(item.action.permission).toEqual({ type: 0, specify_user_ids: ['U1'] })
       expect(String(item.action.data).length).toBeLessThanOrEqual(64)
+      expect(item.action.unsupport_tips).toBe('请改用 /21点 状态 查看牌局')
     }
+  })
+
+  it('不展示局号或 sha，并显式返回 QQ Markdown 与纯文本降级', () => {
+    const message = renderBlackjack(makeGame(), { now: NOW, balance: 900, interactive: true })
+    expect(typeof message).not.toBe('string')
+    if (typeof message === 'string') return
+
+    const markdown = message.markdown?.content ?? ''
+    const visibleText = `${message.text}\n${markdown}`
+    expect(visibleText).not.toContain(GAME_ID)
+    expect(visibleText).not.toContain(GAME_ID.slice(0, 8))
+    expect(visibleText).not.toMatch(/sha/i)
+    expect(markdown).toContain('## 🎴 21点 · 进行中')
+    expect(markdown).toContain('**玩家**　测试玩家')
+    expect(markdown).toContain('**💰 下注**　100')
+    expect(markdown).toContain('庄家　K♥　??　明牌 10 点')
+    expect(markdown).not.toContain('7♣')
+    expect(message.text).not.toMatch(/[*#`]/)
+  })
+
+  it('按显示宽度对齐庄家、玩家和分隔线', () => {
+    const message = renderBlackjack(makeGame(), { now: NOW, interactive: false })
+    expect(typeof message).not.toBe('string')
+    if (typeof message === 'string') return
+
+    expect(message.text).toContain(
+      [
+        '庄家　K♥　??　明牌 10 点',
+        '────────────────────────',
+        '你　　A♠　9♦　软 20',
+      ].join('\n'),
+    )
+  })
+
+  it('免费局不显示免费局、下注或余额行', () => {
+    const game = makeGame({
+      bet: 0,
+      chips_enabled: false,
+      state: {
+        deck: [],
+        player: ['AS', '9D'],
+        dealer: ['KH', '7C'],
+        actions: 1,
+        doubled: true,
+      },
+    })
+    const message = renderBlackjack(game, {
+      now: NOW,
+      balance: 900,
+      interactive: true,
+      chipsCurrentlyEnabled: false,
+    })
+    expect(typeof message).not.toBe('string')
+    if (typeof message === 'string') return
+
+    const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
+    expect(visibleText).not.toContain('免费局')
+    expect(visibleText).not.toContain('下注')
+    expect(visibleText).not.toContain('余额')
   })
 
   it('非开局者只看牌面，不生成按钮', () => {
@@ -95,15 +156,25 @@ describe('renderBlackjack', () => {
     expect(message.keyboard).toBeUndefined()
   })
 
-  it('关闭筹码后，旧筹码局仍提示按原注结算', () => {
+  it('关闭筹码后，旧筹码局仍显示下注和原注结算提示，但不显示余额', () => {
     const message = renderBlackjack(makeGame(), {
       now: NOW,
+      balance: 900,
       interactive: true,
       chipsCurrentlyEnabled: false,
     })
     expect(typeof message).not.toBe('string')
     if (typeof message === 'string') return
-    expect(message.text).toContain('本局仍按开局时的原注结算')
+    const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
+    expect(visibleText).toContain('下注：100')
+    expect(visibleText).toContain('本局仍按开局时的原注结算')
+    expect(visibleText).not.toContain('余额')
+  })
+})
+
+describe('renderHelp', () => {
+  it('显示全群共享的局间冷却', () => {
+    expect(renderHelp(defaultConfig)).toContain('🕒 局间冷却：10 秒（全群）')
   })
 })
 

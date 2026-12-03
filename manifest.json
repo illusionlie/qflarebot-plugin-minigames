@@ -1,6 +1,6 @@
 {
   "name": "minigames",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "apiVersion": 2,
   "permissions": [
     "db",
@@ -135,6 +135,14 @@
         "default": 300,
         "minimum": 30,
         "maximum": 86400
+      },
+      "blackjack_cooldown_seconds": {
+        "type": "integer",
+        "title": "21 点局间冷却（秒）",
+        "description": "每局结束后到下一局开始前的冷却秒数，按全群共享。",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 86400
       }
     }
   },
@@ -145,6 +153,7 @@
     "blackjack_min_bet": 10,
     "blackjack_default_bet": 100,
     "blackjack_max_bet": 1000,
-    "blackjack_timeout_seconds": 300
+    "blackjack_timeout_seconds": 300,
+    "blackjack_cooldown_seconds": 10
   }
 }

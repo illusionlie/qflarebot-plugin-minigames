@@ -31,6 +31,7 @@ export interface GameRow {
   chips_enabled: number
   extra_charged: number
   timeout_seconds: number
+  cooldown_seconds: number
   result: BlackjackOutcome | null
   payout: number
   created_at: number
@@ -47,6 +48,7 @@ export type Game = Omit<GameRow, 'chips_enabled' | 'extra_charged' | 'state_json
 
 export type StartResult =
   | { ok: true; game: Game; balance: number }
+  | { ok: false; reason: 'cooldown'; retryAfterMs: number }
   | {
       ok: false
       reason: 'busy' | 'insufficient' | 'invalid_bet' | 'config' | 'conflict'
@@ -71,7 +73,7 @@ export type ActionResult =
 
 const GAME_COLUMNS = `
   game_id, group_id, user_id, user_name, game_type, status, version, state_json,
-  bet, chips_enabled, extra_charged, timeout_seconds, result, payout,
+  bet, chips_enabled, extra_charged, timeout_seconds, cooldown_seconds, result, payout,
   created_at, updated_at, expires_at, finished_at
 `
 
@@ -94,6 +96,24 @@ function isUniqueConstraintError(error: unknown): boolean {
   return error instanceof Error && /UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(error.message)
 }
 
+function isDuplicateColumnError(error: unknown): boolean {
+  return error instanceof Error && /duplicate column name/i.test(error.message)
+}
+
+async function cooldownRemaining(db: PluginDB, groupId: string, now: number): Promise<number> {
+  const latest = await db.first<{ finished_at: number; cooldown_seconds: number }>(
+    `
+      SELECT finished_at, cooldown_seconds FROM {games}
+      WHERE group_id = ? AND status = 'finished' AND finished_at IS NOT NULL
+      ORDER BY finished_at DESC, game_id DESC
+      LIMIT 1
+    `,
+    groupId,
+  )
+  if (!latest || latest.cooldown_seconds === 0) return 0
+  return Math.max(0, latest.finished_at + latest.cooldown_seconds * 1000 - now)
+}
+
 export async function initSchema(db: PluginDB): Promise<void> {
   await db.exec(`
     CREATE TABLE IF NOT EXISTS {games} (
@@ -109,6 +129,7 @@ export async function initSchema(db: PluginDB): Promise<void> {
       chips_enabled INTEGER NOT NULL,
       extra_charged INTEGER NOT NULL DEFAULT 0,
       timeout_seconds INTEGER NOT NULL,
+      cooldown_seconds INTEGER NOT NULL DEFAULT 10,
       result TEXT,
       payout INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
@@ -122,6 +143,9 @@ export async function initSchema(db: PluginDB): Promise<void> {
 
     CREATE INDEX IF NOT EXISTS {games_playing_expiry}
       ON {games}(expires_at) WHERE status = 'playing';
+
+    CREATE INDEX IF NOT EXISTS {games_group_finished_recent}
+      ON {games}(group_id, finished_at DESC) WHERE status = 'finished';
 
     CREATE TABLE IF NOT EXISTS {chip_ledger} (
       group_id TEXT NOT NULL,
@@ -140,6 +164,12 @@ export async function initSchema(db: PluginDB): Promise<void> {
       PRIMARY KEY(group_id, user_id)
     ) WITHOUT ROWID;
   `)
+
+  try {
+    await db.exec('ALTER TABLE {games} ADD COLUMN cooldown_seconds INTEGER NOT NULL DEFAULT 10')
+  } catch (error) {
+    if (!isDuplicateColumnError(error)) throw error
+  }
 }
 
 export async function startBlackjack(
@@ -169,6 +199,9 @@ export async function startBlackjack(
     }
   }
 
+  const retryAfterMs = await cooldownRemaining(db, input.groupId, now)
+  if (retryAfterMs > 0) return { ok: false, reason: 'cooldown', retryAfterMs }
+
   const balance = await getBalance(db, input.groupId, input.userId)
   if (cfg.chips_enabled && balance < bet) return { ok: false, reason: 'insufficient', balance }
 
@@ -185,13 +218,28 @@ export async function startBlackjack(
       sql: `
         INSERT INTO {games} (
           game_id, group_id, user_id, user_name, game_type, status, version, state_json,
-          bet, chips_enabled, extra_charged, timeout_seconds, result, payout,
+          bet, chips_enabled, extra_charged, timeout_seconds, cooldown_seconds, result, payout,
           created_at, updated_at, expires_at, finished_at
         )
-        SELECT ?, ?, ?, ?, 'blackjack', 'playing', 1, ?, ?, ?, 0, ?, NULL, 0, ?, ?, ?, NULL
+        SELECT ?, ?, ?, ?, 'blackjack', 'playing', 1, ?, ?, ?, 0, ?, ?, NULL, 0, ?, ?, ?, NULL
         WHERE NOT EXISTS (
           SELECT 1 FROM {games} WHERE group_id = ? AND status = 'playing'
         )
+          AND NOT EXISTS (
+            SELECT 1 FROM {games} AS latest_finished
+            WHERE latest_finished.group_id = ?
+              AND latest_finished.status = 'finished'
+              AND latest_finished.game_id = (
+                SELECT recent.game_id FROM {games} AS recent
+                WHERE recent.group_id = latest_finished.group_id
+                  AND recent.status = 'finished'
+                ORDER BY recent.finished_at DESC, recent.game_id DESC
+                LIMIT 1
+              )
+              AND latest_finished.finished_at IS NOT NULL
+              AND latest_finished.cooldown_seconds > 0
+              AND latest_finished.finished_at + latest_finished.cooldown_seconds * 1000 > ?
+          )
           AND (
             ? = 0
             OR COALESCE((
@@ -209,10 +257,13 @@ export async function startBlackjack(
         bet,
         chipsEnabled,
         cfg.blackjack_timeout_seconds,
+        cfg.blackjack_cooldown_seconds,
         now,
         now,
         expiresAt,
         input.groupId,
+        input.groupId,
+        now,
         chipsEnabled,
         input.groupId,
         input.userId,
@@ -291,6 +342,10 @@ export async function startBlackjack(
   if (results[0]?.changes !== 1) {
     const current = await getActiveGame(db, input.groupId)
     const latestBalance = await getBalance(db, input.groupId, input.userId)
+    if (!current) {
+      const retryAfterMs = await cooldownRemaining(db, input.groupId, now)
+      if (retryAfterMs > 0) return { ok: false, reason: 'cooldown', retryAfterMs }
+    }
     return {
       ok: false,
       reason: current

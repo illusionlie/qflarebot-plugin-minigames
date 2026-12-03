@@ -6,6 +6,7 @@ export interface Config {
   blackjack_default_bet: number;
   blackjack_max_bet: number;
   blackjack_timeout_seconds: number;
+  blackjack_cooldown_seconds: number;
 }
 
 function integerProperty(
@@ -68,6 +69,13 @@ const numericProperties = {
     30,
     86_400,
   ),
+  blackjack_cooldown_seconds: integerProperty(
+    "21 点局间冷却（秒）",
+    "每局结束后到下一局开始前的冷却秒数，按全群共享。",
+    10,
+    0,
+    86_400,
+  ),
 } as const;
 
 export const configSchema = {
@@ -91,6 +99,7 @@ export const defaultConfig: Config = {
   blackjack_default_bet: configSchema.properties.blackjack_default_bet.default,
   blackjack_max_bet: configSchema.properties.blackjack_max_bet.default,
   blackjack_timeout_seconds: configSchema.properties.blackjack_timeout_seconds.default,
+  blackjack_cooldown_seconds: configSchema.properties.blackjack_cooldown_seconds.default,
 };
 
 type NumericConfigKey = keyof typeof numericProperties;

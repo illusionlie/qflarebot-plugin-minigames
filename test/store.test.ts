@@ -65,7 +65,7 @@ async function startOk(
     random,
   )
   expect(result.ok).toBe(true)
-  if (!result.ok) throw new Error(`开局失败: ${result.reason}`)
+  if (!result.ok) throw new Error(`开局失败: ${JSON.stringify(result)}`)
   return result
 }
 
@@ -90,6 +90,22 @@ async function actOk(
 
 async function replaceState(db: SqliteTestDB['db'], gameId: string, state: BlackjackState): Promise<void> {
   await db.run('UPDATE {games} SET state_json = ? WHERE game_id = ?', JSON.stringify(state), gameId)
+}
+
+async function finishGame(
+  db: SqliteTestDB['db'],
+  cfg: Config,
+  game: Game,
+  now: number,
+): Promise<Game> {
+  await replaceState(db, game.game_id, {
+    deck: [],
+    player: ['10S', '9H'],
+    dealer: ['10H', '7C'],
+    actions: 0,
+    doubled: false,
+  })
+  return actOk(db, cfg, game, 'stand', now)
 }
 
 async function ledgerDeltas(db: SqliteTestDB['db'], groupId: string, userId: string): Promise<number[]> {
@@ -382,12 +398,168 @@ describe('21 点持久化与资金安全', () => {
 
     await seed(db, 'group-a', 'user-a', 100)
     const started = await startOk(db, defaultConfig, 'group-a', 'user-a', 1_000, 100, () => 0)
+    expect(started.game.cooldown_seconds).toBe(10)
     expect(await latestGame(db, 'group-a')).toMatchObject({ game_id: started.game.game_id })
+  })
+
+  it('旧表升级补回冷却快照列，重复执行幂等', async () => {
+    const { db, raw } = await setup()
+    await db.run(
+      `INSERT INTO {games} (
+        game_id, group_id, user_id, user_name, game_type, status, version, state_json,
+        bet, chips_enabled, extra_charged, timeout_seconds, result, payout,
+        created_at, updated_at, expires_at, finished_at, cooldown_seconds
+      ) VALUES (?, ?, ?, ?, 'blackjack', 'finished', 1, ?, 0, 0, 0, 300, 'win', 0, ?, ?, ?, ?, 10)`,
+      'old-game', 'group-old', 'user-old', 'Old',
+      JSON.stringify({ deck: [], player: ['10S', '9H'], dealer: ['10H', '7C'], actions: 0, doubled: false }),
+      1_000, 2_000, 301_000, 2_000,
+    )
+    await db.run('ALTER TABLE {games} DROP COLUMN cooldown_seconds')
+
+    await initSchema(db)
+    await initSchema(db)
+
+    expect(await getGame(db, 'old-game')).toMatchObject({
+      group_id: 'group-old',
+      status: 'finished',
+      finished_at: 2_000,
+      cooldown_seconds: 10,
+    })
+    const columns = raw.prepare(`PRAGMA table_info(${db.table('games')})`).all() as Array<{
+      name: string
+      type: string
+      notnull: number
+    }>
+    expect(columns.find((column) => column.name === 'cooldown_seconds')).toMatchObject({
+      type: 'INTEGER',
+      notnull: 1,
+    })
+  })
+
+  it('默认结束后同群立即开局处于冷却，到期后可开', async () => {
+    const { db } = await setup()
+    const cfg = { ...defaultConfig }
+    await seed(db, 'group-a', 'user-a', 1_000)
+    await seed(db, 'group-a', 'user-b', 1_000, 'seed:group-a:user-b')
+    const first = await startOk(db, cfg, 'group-a', 'user-a', 1_000, undefined, () => 0)
+    expect(first.game.cooldown_seconds).toBe(10)
+    const finished = await finishGame(db, cfg, first.game, 2_000)
+    expect(finished).toMatchObject({ status: 'finished', finished_at: 2_000 })
+
+    await expect(startBlackjack(db, cfg, {
+      groupId: 'group-a', userId: 'user-b', userName: 'B',
+    }, 2_001, () => 0)).resolves.toEqual({
+      ok: false,
+      reason: 'cooldown',
+      retryAfterMs: 9_999,
+    })
+    expect(await getActiveGame(db, 'group-a')).toBeNull()
+    expect(await latestGame(db, 'group-a')).toMatchObject({ status: 'finished', finished_at: 2_000 })
+
+    await expect(startBlackjack(db, cfg, {
+      groupId: 'group-a', userId: 'user-b', userName: 'B',
+    }, 11_999, () => 0)).resolves.toMatchObject({
+      ok: false,
+      reason: 'cooldown',
+      retryAfterMs: 1,
+    })
+    const next = await startOk(db, cfg, 'group-a', 'user-b', 12_000, undefined, () => 0)
+    expect(next.game.status).toBe('playing')
+  })
+
+  it('冷却预检后若刚产生结束局，原子 INSERT 守卫仍阻止开局且不扣注', async () => {
+    const { db } = await setup()
+    const cfg = { ...defaultConfig }
+    await seed(db, 'group-a', 'user-a', 1_000)
+    const now = 2_000
+    const originalBatch = db.batch.bind(db)
+    let injected = false
+
+    db.batch = async (statements) => {
+      if (!injected) {
+        injected = true
+        await db.run(
+          `INSERT INTO {games} (
+            game_id, group_id, user_id, user_name, game_type, status, version, state_json,
+            bet, chips_enabled, extra_charged, timeout_seconds, cooldown_seconds, result, payout,
+            created_at, updated_at, expires_at, finished_at
+          ) VALUES (?, ?, ?, ?, 'blackjack', 'finished', 1, ?, 0, 0, 0, 300, 10, 'loss', 0, ?, ?, ?, ?)`,
+          'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+          'group-a',
+          'user-a',
+          'A',
+          JSON.stringify({ deck: [], player: [], dealer: [], actions: 0, doubled: false }),
+          now - 1,
+          now,
+          now - 1,
+          now,
+        )
+      }
+      return originalBatch(statements)
+    }
+
+    await expect(startBlackjack(db, cfg, {
+      groupId: 'group-a', userId: 'user-a', userName: 'A', bet: 100,
+    }, now, () => 0)).resolves.toEqual({
+      ok: false,
+      reason: 'cooldown',
+      retryAfterMs: 10_000,
+    })
+    expect(await getActiveGame(db, 'group-a')).toBeNull()
+    expect(await getBalance(db, 'group-a', 'user-a')).toBe(1_000)
+    expect(await ledgerDeltas(db, 'group-a', 'user-a')).toEqual([])
+  })
+
+  it('冷却为 0 秒时结束后可立即开局', async () => {
+    const { db } = await setup()
+    const cfg = { ...defaultConfig, chips_enabled: false, blackjack_cooldown_seconds: 0 }
+    const first = await startOk(db, cfg, 'group-a', 'user-a', 1_000, undefined, () => 0)
+    await finishGame(db, cfg, first.game, 2_000)
+
+    const next = await startOk(db, cfg, 'group-a', 'user-a', 2_000, undefined, () => 0)
+    expect(next.game).toMatchObject({ status: 'playing', cooldown_seconds: 0 })
+  })
+
+  it('不同群的冷却互不影响', async () => {
+    const { db } = await setup()
+    const cfg = { ...defaultConfig, chips_enabled: false }
+    const first = await startOk(db, cfg, 'group-a', 'user-a', 1_000, undefined, () => 0)
+    await finishGame(db, cfg, first.game, 2_000)
+
+    await expect(startBlackjack(db, cfg, {
+      groupId: 'group-a', userId: 'user-a', userName: 'A',
+    }, 2_001, () => 0)).resolves.toMatchObject({ ok: false, reason: 'cooldown' })
+    const otherGroup = await startOk(db, cfg, 'group-b', 'user-a', 2_001, undefined, () => 0)
+    expect(otherGroup.game).toMatchObject({ group_id: 'group-b', status: 'playing' })
+  })
+
+  it('冷却使用结束局的开局快照，不受后续配置修改影响', async () => {
+    const { db } = await setup()
+    const cfg = { ...defaultConfig, chips_enabled: false, blackjack_cooldown_seconds: 30 }
+    const first = await startOk(db, cfg, 'group-a', 'user-a', 1_000, undefined, () => 0)
+    await finishGame(db, cfg, first.game, 2_000)
+
+    const shortened = { ...cfg, blackjack_cooldown_seconds: 0 }
+    await expect(startBlackjack(db, shortened, {
+      groupId: 'group-a', userId: 'user-a', userName: 'A',
+    }, 2_001, () => 0)).resolves.toEqual({
+      ok: false,
+      reason: 'cooldown',
+      retryAfterMs: 29_999,
+    })
+
+    const next = await startOk(db, shortened, 'group-a', 'user-a', 32_000, undefined, () => 0)
+    expect(next.game.cooldown_seconds).toBe(0)
+    await finishGame(db, shortened, next.game, 33_000)
+
+    const restored = { ...cfg, blackjack_cooldown_seconds: 30 }
+    const afterZeroCooldown = await startOk(db, restored, 'group-a', 'user-a', 33_001, undefined, () => 0)
+    expect(afterZeroCooldown.game).toMatchObject({ status: 'playing', cooldown_seconds: 30 })
   })
 
   it('战绩按群用户统计，超时计负', async () => {
     const { db } = await setup()
-    const cfg = { ...defaultConfig }
+    const cfg = { ...defaultConfig, blackjack_cooldown_seconds: 0 }
     await seed(db, 'group-a', 'user-a', 1_000)
 
     const cases: Array<{ player: string[]; dealer: string[] }> = [

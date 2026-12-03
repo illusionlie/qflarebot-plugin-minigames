@@ -5,7 +5,7 @@
 - GitHub 仓库：`illusionlie/qflarebot-plugin-minigames`
 - npm 包名：`qflarebot-plugin-minigames`
 - QFlareBot 插件名：`minigames`
-- 当前版本：`0.1.0`
+- 当前版本：`0.2.0`
 - 运行平台：QFlareBot / Cloudflare Workers / QQ 群聊
 
 修改包名或插件名前，先确认 QFlareBot 的命名约定：仓库和包名使用 `qflarebot-plugin-<name>`，`definePlugin().name` 使用去掉前缀的 `<name>`。
@@ -23,6 +23,7 @@
 - `chip_ledger` 是不可变账本，禁止直接更新或删除流水来改余额。
 - 新增小游戏必须复用 `games` 的群级活跃局约束和 `chips.ts` 的账本语句构造器。
 - 筹码开启时，余额不足不得创建可玩牌局；关闭时新局免费，旧局按开局快照结算。
+- 局间冷却是全群共享，使用每局开始时的 `blackjack_cooldown_seconds` 快照；新增持久化列时必须提供幂等迁移。
 - 所有资金写操作使用 D1 `batch`。不得假设 `changes = 0` 会自动回滚整批。
 - 结算流水必须绑定新版本、最终结果、返还金额和实际扣款记录。
 - 加倍补偿、超时结算、重复按钮和旧版本回调必须保持幂等。
@@ -35,6 +36,8 @@
 - 按钮 ID 保持 `bj_hit`、`bj_stand`、`bj_double`，同一键盘内 ID 必须唯一。
 - 按钮载荷携带 `gameId/version/action`，服务端必须再次校验群、开局者、按钮 ID 和动作。
 - QQ 群聊没有可靠的编辑消息接口，每次操作发送新牌面，不依赖编辑旧消息。
+- 牌面显式使用 `markdown.content`，同时提供无 Markdown 标记的 `text` 降级内容。
+- QQ Markdown 不支持代码块和表格；对齐使用全角空格，不依赖 ASCII 多空格。
 - 用户可见文本使用中文，牌面使用 Unicode 花色。
 
 ## 提交前检查

@@ -15,6 +15,7 @@ describe("minigames config", () => {
       blackjack_default_bet: 100,
       blackjack_max_bet: 1_000,
       blackjack_timeout_seconds: 300,
+      blackjack_cooldown_seconds: 10,
     });
 
     expect(
@@ -41,6 +42,7 @@ describe("minigames config", () => {
         blackjack_default_bet: 1,
         blackjack_max_bet: 1,
         blackjack_timeout_seconds: 30,
+        blackjack_cooldown_seconds: 0,
       }),
     ).toBeNull();
 
@@ -53,6 +55,7 @@ describe("minigames config", () => {
         blackjack_default_bet: 1_000_000_000,
         blackjack_max_bet: 1_000_000_000,
         blackjack_timeout_seconds: 86_400,
+        blackjack_cooldown_seconds: 86_400,
       }),
     ).toBeNull();
   });
@@ -67,6 +70,8 @@ describe("minigames config", () => {
     ["blackjack_max_bet", 0],
     ["blackjack_timeout_seconds", 29],
     ["blackjack_timeout_seconds", 86_401],
+    ["blackjack_cooldown_seconds", -1],
+    ["blackjack_cooldown_seconds", 86_401],
   ])("拒绝越界值 %s=%s", (key, value) => {
     expect(configProblem(configWith({ [key]: value }))).toContain("必须在");
   });
@@ -74,6 +79,9 @@ describe("minigames config", () => {
   it("拒绝错误类型和非安全整数", () => {
     expect(configProblem(configWith({ chips_enabled: "true" }))).toContain("布尔值");
     expect(configProblem(configWith({ checkin_reward: 1.5 }))).toContain("安全整数");
+    expect(configProblem(configWith({ blackjack_cooldown_seconds: 1.5 }))).toContain(
+      "安全整数",
+    );
     expect(configProblem(configWith({ blackjack_min_bet: undefined }))).toContain(
       "安全整数",
     );
