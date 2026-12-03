@@ -1,0 +1,319 @@
+import type {
+  ButtonInput,
+  CommandInput,
+  OutgoingMessage,
+  PluginContext,
+  Session,
+} from '@qqbot/sdk'
+import type { BlackjackAction } from './blackjack.js'
+import { configProblem, type Config } from './config.js'
+import {
+  applyBlackjackAction,
+  expireGroup,
+  getActiveGame,
+  getBlackjackStats,
+  getGame,
+  latestGame,
+  startBlackjack,
+} from './store.js'
+import { checkIn, getBalance, getLastCheckin } from './chips.js'
+import { renderBlackjack, renderHelp } from './render.js'
+
+const GROUP_ONLY = '这个游戏只能在群里使用。'
+const ACTION_BY_ID: Record<string, BlackjackAction> = {
+  bj_hit: 'hit',
+  bj_stand: 'stand',
+  bj_double: 'double',
+}
+
+interface GroupInput {
+  session: Session
+  ctx: PluginContext<Config>
+}
+
+async function inGroup(
+  input: GroupInput,
+  handler: (group: GroupInput) => Promise<OutgoingMessage>,
+): Promise<OutgoingMessage> {
+  if (input.session.scene !== 'group') return GROUP_ONLY
+  try {
+    return await handler(input)
+  } catch (error) {
+    input.ctx.logger.error('小游戏处理命令出错', {
+      error: error instanceof Error ? error.stack ?? error.message : String(error),
+    })
+    return '处理请求时出错，请稍后再试。'
+  }
+}
+
+function formatWait(ms: number): string {
+  const seconds = Math.max(0, Math.ceil(ms / 1000))
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours} 小时 ${minutes % 60} 分`
+  return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`
+}
+
+function parseBet(text: string): number | undefined {
+  if (!/^\d+$/.test(text)) return undefined
+  const value = Number(text)
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+
+function startProblem(reason: string, balance?: number): string {
+  switch (reason) {
+    case 'busy':
+      return '本群已经有一桌 21 点正在进行，请先等它结束，或用 /21点 状态 查看。'
+    case 'insufficient':
+      return `筹码不足：当前余额 ${balance ?? 0}。先发 /签到，或等下一局再试。`
+    case 'invalid_bet':
+      return '下注金额必须是正整数。'
+    case 'config':
+      return '插件配置有误，请让管理员检查筹码与下注设置。'
+    default:
+      return '刚才有人同时操作了牌局，请再试一次。'
+  }
+}
+
+export function startCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const problem = configProblem(ctx.config)
+    if (problem) return `⚙️ ${problem}`
+
+    const now = Date.now()
+    const groupId = session.targetId
+    await expireGroup(ctx.db, groupId, now)
+    const active = await getActiveGame(ctx.db, groupId)
+    if (active) {
+      const balance = await getBalance(ctx.db, groupId, session.userId)
+      return renderBlackjack(active, {
+        now,
+        balance,
+        interactive: active.user_id === session.userId,
+        chipsCurrentlyEnabled: ctx.config.chips_enabled,
+        note: active.user_id === session.userId ? '你已有一局正在进行。' : '本群牌局正在进行，仅开局者可以操作。',
+      })
+    }
+
+    let bet: number | undefined
+    if (ctx.config.chips_enabled) {
+      const text = input.argText.trim()
+      bet = text ? parseBet(text) : ctx.config.blackjack_default_bet
+      if (bet === undefined) return '用法：/21点 [筹码]，例如 /21点 100。'
+    }
+
+    const result = await startBlackjack(
+      ctx.db,
+      ctx.config,
+      { groupId, userId: session.userId, userName: session.userName, bet },
+      now,
+    )
+    if (!result.ok) return startProblem(result.reason, result.balance)
+
+    return renderBlackjack(result.game, {
+      now,
+      balance: result.balance,
+      interactive: result.game.status === 'playing',
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+    })
+  })
+}
+
+export function statusCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const now = Date.now()
+    const groupId = session.targetId
+    await expireGroup(ctx.db, groupId, now)
+    const game = (await getActiveGame(ctx.db, groupId)) ?? (await latestGame(ctx.db, groupId))
+    if (!game) return '本群还没有 21 点记录。发 /21点 开一桌吧。'
+
+    const balance = await getBalance(ctx.db, groupId, session.userId)
+    const isOwner = game.user_id === session.userId
+    return renderBlackjack(game, {
+      now,
+      balance,
+      interactive: game.status === 'playing' && isOwner,
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      note: game.status === 'playing' && !isOwner ? '仅开局者可以操作这桌牌局。' : undefined,
+    })
+  })
+}
+
+export function checkinCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const problem = configProblem(ctx.config)
+    if (problem) return `⚙️ ${problem}`
+
+    const result = await checkIn(
+      ctx.db,
+      ctx.config,
+      session.targetId,
+      session.userId,
+      Date.now(),
+    )
+    if (!result.ok) {
+      return `🕒 还没到签到时间，请等待 ${formatWait(result.retryAfterMs)}。`
+    }
+
+    const lines = [
+      `✅ 签到成功，获得 ${result.reward} 筹码`,
+      `🎟️ 当前余额：${result.balance}`,
+      `🕒 下次签到：${ctx.config.checkin_cooldown_seconds === 0 ? '现在' : `${formatWait(ctx.config.checkin_cooldown_seconds * 1000)} 后`}`,
+    ]
+    if (!ctx.config.chips_enabled) lines.push('筹码系统当前关闭，余额会保留到下次开启。')
+    return lines.join('\n')
+  })
+}
+
+export function walletCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const problem = configProblem(ctx.config)
+    if (problem) return `⚙️ ${problem}`
+
+    const now = Date.now()
+    const groupId = session.targetId
+    const [balance, lastCheckinAt, stats] = await Promise.all([
+      getBalance(ctx.db, groupId, session.userId),
+      getLastCheckin(ctx.db, groupId, session.userId),
+      getBlackjackStats(ctx.db, groupId, session.userId),
+    ])
+    const checkinText = lastCheckinAt === null
+      ? '还未签到'
+      : ctx.config.checkin_cooldown_seconds === 0
+        ? '现在就可以再次签到'
+        : `下次签到：${formatWait(lastCheckinAt + ctx.config.checkin_cooldown_seconds * 1000 - now)} 后`
+
+    return [
+      '🎟️ 我的筹码',
+      `余额：${balance}`,
+      `签到：${checkinText}`,
+      '',
+      '🃏 21点战绩：',
+      `${stats.total} 局 · ${stats.wins} 胜 / ${stats.losses} 负 / ${stats.pushes} 平`,
+      '',
+      ctx.config.chips_enabled ? '筹码系统开启中，开局需要下注。' : '筹码系统关闭中，新游戏免费。',
+    ].join('\n')
+  })
+}
+
+export function helpCommand(input: CommandInput<Config>): OutgoingMessage {
+  return renderHelp(input.ctx.config)
+}
+
+interface ButtonPayload {
+  gameId: string
+  version: number
+  action: BlackjackAction
+}
+
+function parseButtonPayload(buttonId: string, data: string): ButtonPayload | undefined {
+  const action = ACTION_BY_ID[buttonId]
+  if (!action || data.length > 64) return undefined
+  const parts = data.split(':')
+  if (parts.length !== 4 || parts[0] !== 'bj') return undefined
+  const [, gameId, versionText, dataAction] = parts
+  if (!gameId || !/^[0-9a-f-]{36}$/i.test(gameId)) return undefined
+  if (!versionText || !/^[1-9]\d*$/.test(versionText)) return undefined
+  const version = Number(versionText)
+  if (!Number.isSafeInteger(version) || dataAction !== action) return undefined
+  return { gameId, version, action }
+}
+
+async function sendButtonMessage(
+  input: ButtonInput<Config>,
+  message: OutgoingMessage,
+): Promise<void> {
+  if (input.session.canReply) {
+    const result = await input.session.reply(message)
+    if (result.ok) return
+  }
+  const fallback = await input.session.send(message)
+  if (!fallback.ok) {
+    input.ctx.logger.warn('小游戏按钮消息发送失败', {
+      status: fallback.status,
+      code: fallback.code,
+      error: fallback.error,
+    })
+  }
+}
+
+export async function blackjackButton(input: ButtonInput<Config>): Promise<OutgoingMessage | number | undefined> {
+  if (input.session.scene !== 'group') return 4
+  const payload = parseButtonPayload(input.buttonId, input.buttonData)
+  if (!payload) return 1
+
+  try {
+    const { session, ctx } = input
+    const now = Date.now()
+    const game = await getGame(ctx.db, payload.gameId)
+    if (!game) return 1
+    if (game.group_id !== session.targetId || game.user_id !== session.userId) return 4
+
+    const balance = await getBalance(ctx.db, session.targetId, session.userId)
+    if (game.version !== payload.version || game.status === 'finished') {
+      await sendButtonMessage(input, renderBlackjack(game, {
+        now,
+        balance,
+        interactive: game.status === 'playing',
+        chipsCurrentlyEnabled: ctx.config.chips_enabled,
+        note: game.status === 'finished' ? '这局已经结束，旧按钮不会再次结算。' : '操作太快，已按最新牌面处理。',
+      }))
+      return undefined
+    }
+
+    const result = await applyBlackjackAction(ctx.db, ctx.config, {
+      groupId: session.targetId,
+      userId: session.userId,
+      gameId: payload.gameId,
+      expectedVersion: payload.version,
+      action: payload.action,
+    }, now)
+
+    if (!result.ok) {
+      if (result.game) {
+        const note = result.reason === 'expired'
+          ? '这局已经超时判负。'
+          : result.reason === 'insufficient'
+            ? `余额不足，无法加倍。当前余额：${result.balance ?? 0}`
+            : result.reason === 'cannot_double'
+              ? '现在不能加倍：只能在起手两张牌时加倍一次。'
+              : '牌局状态刚刚发生变化，请再看一眼最新牌面。'
+        await sendButtonMessage(input, renderBlackjack(result.game, {
+          now,
+          balance: result.balance ?? balance,
+          interactive: result.game.status === 'playing',
+          chipsCurrentlyEnabled: ctx.config.chips_enabled,
+          note,
+        }))
+        return undefined
+      }
+      return result.reason === 'forbidden' ? 4 : 1
+    }
+
+    const nextBalance = await getBalance(ctx.db, session.targetId, session.userId)
+    await sendButtonMessage(input, renderBlackjack(result.game, {
+      now,
+      balance: nextBalance,
+      interactive: result.game.status === 'playing',
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      note: result.stale
+        ? result.game.result === 'timeout'
+          ? '这局已经超时判负，旧操作没有生效。'
+          : '操作太快，已按最新牌面处理。'
+        : undefined,
+    }))
+    return undefined
+  } catch (error) {
+    ctxLoggerError(input.ctx, error)
+    await sendButtonMessage(input, '处理牌局操作时出错，请用 /21点 状态 确认当前状态。')
+    return undefined
+  }
+}
+
+function ctxLoggerError(ctx: PluginContext<Config>, error: unknown): void {
+  ctx.logger.error('小游戏按钮处理出错', {
+    error: error instanceof Error ? error.stack ?? error.message : String(error),
+  })
+}

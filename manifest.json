@@ -1,0 +1,150 @@
+{
+  "name": "minigames",
+  "version": "0.1.0",
+  "apiVersion": 2,
+  "permissions": [
+    "db",
+    "proactive"
+  ],
+  "depends": {},
+  "conflicts": [],
+  "commands": [
+    {
+      "name": "21点",
+      "aliases": [
+        "二十一点",
+        "blackjack"
+      ],
+      "usage": "/21点 [筹码]",
+      "description": "开一桌 21 点，默认下注可修改"
+    },
+    {
+      "name": "21点 状态",
+      "aliases": [
+        "二十一点 状态",
+        "blackjack status"
+      ],
+      "description": "查看本群当前或最近一桌 21 点"
+    },
+    {
+      "name": "签到",
+      "aliases": [
+        "每日签到",
+        "checkin"
+      ],
+      "description": "领取签到筹码"
+    },
+    {
+      "name": "筹码",
+      "aliases": [
+        "我的筹码",
+        "balance"
+      ],
+      "description": "查看余额、签到与 21 点战绩"
+    },
+    {
+      "name": "小游戏帮助",
+      "aliases": [
+        "小游戏菜单",
+        "minigames"
+      ],
+      "description": "查看命令、筹码与 21 点规则"
+    }
+  ],
+  "regex": [],
+  "events": [],
+  "buttons": [
+    {
+      "id": "bj_hit",
+      "dataPattern": "^bj:"
+    },
+    {
+      "id": "bj_stand",
+      "dataPattern": "^bj:"
+    },
+    {
+      "id": "bj_double",
+      "dataPattern": "^bj:"
+    }
+  ],
+  "cron": [
+    {
+      "name": "expire_blackjack",
+      "cron": "* * * * *"
+    }
+  ],
+  "routes": [],
+  "hasMiddleware": false,
+  "services": [],
+  "durableObjects": [],
+  "displayName": "文字小游戏",
+  "description": "群聊文字 21 点与筹码系统：签到、下注、要牌、停牌、加倍，支持后续小游戏扩展",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "chips_enabled": {
+        "type": "boolean",
+        "title": "启用筹码系统",
+        "description": "开启后小游戏需要下注；关闭后新局免费，余额和签到记录会保留。",
+        "default": true
+      },
+      "checkin_reward": {
+        "type": "integer",
+        "title": "签到奖励",
+        "description": "每次签到获得的筹码数量。",
+        "default": 100,
+        "minimum": 0,
+        "maximum": 1000000000
+      },
+      "checkin_cooldown_seconds": {
+        "type": "integer",
+        "title": "签到冷却时间（秒）",
+        "description": "两次签到之间需要等待的秒数。",
+        "default": 86400,
+        "minimum": 0,
+        "maximum": 31536000
+      },
+      "blackjack_min_bet": {
+        "type": "integer",
+        "title": "21 点最小下注",
+        "description": "21 点每局允许的最小下注筹码数。",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 1000000000
+      },
+      "blackjack_default_bet": {
+        "type": "integer",
+        "title": "21 点默认下注",
+        "description": "玩家未指定金额时使用的默认下注筹码数。",
+        "default": 100,
+        "minimum": 1,
+        "maximum": 1000000000
+      },
+      "blackjack_max_bet": {
+        "type": "integer",
+        "title": "21 点最大下注",
+        "description": "21 点每局允许的最大下注筹码数。",
+        "default": 1000,
+        "minimum": 1,
+        "maximum": 1000000000
+      },
+      "blackjack_timeout_seconds": {
+        "type": "integer",
+        "title": "21 点操作超时（秒）",
+        "description": "21 点每步操作等待玩家响应的最长时间。",
+        "default": 300,
+        "minimum": 30,
+        "maximum": 86400
+      }
+    }
+  },
+  "defaultConfig": {
+    "chips_enabled": true,
+    "checkin_reward": 100,
+    "checkin_cooldown_seconds": 86400,
+    "blackjack_min_bet": 10,
+    "blackjack_default_bet": 100,
+    "blackjack_max_bet": 1000,
+    "blackjack_timeout_seconds": 300
+  }
+}
