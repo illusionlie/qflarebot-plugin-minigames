@@ -210,26 +210,50 @@ describe('renderBlackjack', () => {
 })
 
 describe('renderScratchcard', () => {
-  it('进行中只展示已刮结果，不泄露隐藏格与未来奖金', () => {
-    const message = renderScratchcard(makeScratchcard(), { now: NOW, balance: 990, interactive: true })
+  it('初始消息不显示文本网格、进度、奖金、净收益或倒计时', () => {
+    const message = renderScratchcard(makeScratchcard(), {
+      now: NOW,
+      balance: 990,
+      interactive: true,
+      showProgress: false,
+    })
+    expect(typeof message).not.toBe('string')
+    if (typeof message === 'string') return
+
+    const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
+    expect(visibleText).toContain('刮刮卡 · 进行中')
+    expect(visibleText).toContain('测试玩家')
+    expect(visibleText).toContain('成本：10')
+    expect(visibleText).toContain('你的余额：990')
+    expect(visibleText).not.toContain('进度')
+    expect(visibleText).not.toContain('累计奖金')
+    expect(visibleText).not.toContain('净收益')
+    expect(visibleText).not.toContain('剩余时间')
+    expect(visibleText).not.toContain('│')
+    expect(visibleText).not.toContain(GAME_ID)
+  })
+
+  it('状态消息显示进度、累计奖金、成本、净收益、余额和倒计时', () => {
+    const message = renderScratchcard(makeScratchcard(), {
+      now: NOW,
+      balance: 990,
+      interactive: true,
+      showProgress: true,
+    })
     expect(typeof message).not.toBe('string')
     if (typeof message === 'string') return
 
     const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
     expect(visibleText).toContain('进度：3/9')
     expect(visibleText).toContain('累计奖金：40')
+    expect(visibleText).toContain('成本：10')
     expect(visibleText).toContain('净收益：30')
-    expect(visibleText).toContain('+30')
-    expect(visibleText).toContain('+10')
-    expect(visibleText).toContain('🍋')
-    expect(visibleText).not.toContain('+5')
-    expect(visibleText).not.toContain('🔔')
-    expect(visibleText).not.toContain('🍀')
-    expect(visibleText).not.toContain(GAME_ID)
-    expect((message.text ?? '').split('\n').filter((line) => line.includes('│'))).toHaveLength(3)
+    expect(visibleText).toContain('你的余额：990')
+    expect(visibleText).toContain('04:50')
+    expect(visibleText).not.toContain('│')
   })
 
-  it('进行中给开局者生成 3×3 唯一按钮，载荷与权限严格对应格子', () => {
+  it('进行中给开局者生成九个唯一按钮，并预设每格点击后的结果', () => {
     const message = renderScratchcard(makeScratchcard(), { now: NOW, balance: 990, interactive: true })
     expect(typeof message).not.toBe('string')
     if (typeof message === 'string') return
@@ -245,37 +269,39 @@ describe('renderScratchcard', () => {
     expect(buttons.map((item) => item.render_data.label)).toEqual([
       '+30', '+10', '？', '🍋', '？', '？', '？', '？', '？',
     ])
+    expect(buttons.map((item) => item.render_data.visited_label)).toEqual([
+      '+30', '+10', '+5', '🍋', '🃏', '🍀', '⭐', '🍒', '🔔',
+    ])
     buttons.forEach((item, index) => {
-      expect(item.action.data).toBe(`sc:${GAME_ID}:3:${index}`)
+      expect(item.action.data).toBe(`sc:${GAME_ID}:${index}`)
       expect(String(item.action.data).length).toBeLessThanOrEqual(64)
       expect(item.action.permission).toEqual({ type: 0, specify_user_ids: ['U1'] })
+      expect(item.group_id).toBeUndefined()
     })
   })
 
-  it('付费局显示成本、余额与净收益，免费局明确奖金不计入筹码', () => {
-    const paid = renderScratchcard(makeScratchcard(), { now: NOW, balance: 990, interactive: false })
-    const free = renderScratchcard(makeScratchcard({ bet: 0, chips_enabled: false }), {
+  it('免费局不显示成本、余额、奖金或免费提示', () => {
+    const message = renderScratchcard(makeScratchcard({ bet: 0, chips_enabled: false }), {
       now: NOW,
       balance: 990,
       chipsCurrentlyEnabled: false,
       interactive: false,
+      showProgress: true,
     })
-    expect(typeof paid).not.toBe('string')
-    expect(typeof free).not.toBe('string')
-    if (typeof paid === 'string' || typeof free === 'string') return
+    expect(typeof message).not.toBe('string')
+    if (typeof message === 'string') return
 
-    const paidText = `${paid.text}\n${paid.markdown?.content ?? ''}`
-    const freeText = `${free.text}\n${free.markdown?.content ?? ''}`
-    expect(paidText).toContain('成本：10')
-    expect(paidText).toContain('你的余额：990')
-    expect(paidText).toContain('净收益：30')
-    expect(freeText).toContain('奖金仅展示，不计入筹码')
-    expect(freeText).not.toContain('当场入账')
-    expect(freeText).not.toContain('你的余额')
-    expect(freeText).not.toContain('净收益')
+    const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
+    expect(visibleText).toContain('进度：3/9')
+    expect(visibleText).not.toContain('免费局')
+    expect(visibleText).not.toContain('奖金仅展示')
+    expect(visibleText).not.toContain('成本')
+    expect(visibleText).not.toContain('你的余额')
+    expect(visibleText).not.toContain('累计奖金')
+    expect(visibleText).not.toContain('净收益')
   })
 
-  it('已结束牌局展示全部结果并移除键盘', () => {
+  it('已结束牌局显示完整进度与结算数据并移除键盘', () => {
     const base = makeScratchcard()
     const game = makeScratchcard({
       status: 'finished',
@@ -286,7 +312,12 @@ describe('renderScratchcard', () => {
         cells: base.state.cells.map((cell) => ({ ...cell, revealed: true })),
       },
     })
-    const message = renderScratchcard(game, { now: NOW, balance: 1_025, interactive: true })
+    const message = renderScratchcard(game, {
+      now: NOW,
+      balance: 1_025,
+      interactive: true,
+      showProgress: true,
+    })
     expect(typeof message).not.toBe('string')
     if (typeof message === 'string') return
 
@@ -294,7 +325,7 @@ describe('renderScratchcard', () => {
     expect(visibleText).toContain('刮刮卡 · 已完成')
     expect(visibleText).toContain('进度：9/9')
     expect(visibleText).toContain('累计奖金：45')
-    expect(visibleText).toContain('+5')
+    expect(visibleText).toContain('净收益：35')
     expect(visibleText).not.toContain('？')
     expect(message.keyboard).toBeUndefined()
   })
@@ -303,6 +334,7 @@ describe('renderScratchcard', () => {
     const message = renderScratchcard(makeScratchcard({ user_name: 'A*B_[C]' }), {
       now: NOW,
       interactive: false,
+      showProgress: true,
       note: 'N*O_[P]',
     })
     expect(typeof message).not.toBe('string')
@@ -314,25 +346,34 @@ describe('renderScratchcard', () => {
 })
 
 describe('renderHelp', () => {
-  it('显示全群共享的局间冷却', () => {
-    expect(renderHelp(defaultConfig)).toContain('🕒 局间冷却：10 秒（全群）')
+  it('分别显示 21 点与刮刮卡的全群局间冷却', () => {
+    const help = renderHelp({
+      ...defaultConfig,
+      blackjack_cooldown_seconds: 10,
+      scratchcard_cooldown_seconds: 20,
+    })
+    expect(help).toContain('21 点局间冷却：10 秒（全群）')
+    expect(help).toContain('刮刮卡局间冷却：20 秒（全群）')
+    expect(help).not.toContain('🕒 局间冷却：')
   })
 
-  it('显示刮刮卡命令、奖励概率、成本、超时与共享活跃局规则', () => {
+  it('显示刮刮卡命令、奖励概率、静默逐格操作与完成后结算规则', () => {
     const help = renderHelp(defaultConfig)
     expect(help).toContain('/刮刮卡')
     expect(help).toContain('/刮刮卡 状态')
     expect(help).toContain('+30 1%、+10 3%、+5 10%')
     expect(help).toContain('每张 10 筹码')
     expect(help).toContain('300 秒未操作自动刮完')
-    expect(help).toContain('付费局中奖当场入账；9 格刮完结束；超时自动刮完')
-    expect(help).toContain('与 21 点共享全群活跃局和局间冷却')
+    expect(help).toContain('逐格点击静默更新，9 格全部完成后统一结算')
+    expect(help).toContain('与 21 点共享全群活跃局')
   })
 
-  it('关闭筹码时刮刮卡帮助显示免费而不是成本', () => {
+  it('关闭筹码时不显示成本或免费规则', () => {
     const help = renderHelp({ ...defaultConfig, chips_enabled: false })
-    expect(help).toContain('刮刮卡：当前免费')
+    expect(help).not.toContain('刮刮卡：当前免费')
     expect(help).not.toContain('刮刮卡：每张 10 筹码')
+    expect(help).not.toContain('免费局')
+    expect(help).not.toContain('奖金仅展示')
   })
 })
 

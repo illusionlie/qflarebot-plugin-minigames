@@ -9,6 +9,7 @@ import {
   remainingScratchPayout,
   revealAllScratchCells,
   revealScratchCell,
+  SCRATCHCARD_CELL_COUNT,
   type ScratchOutcome,
   type ScratchState,
 } from './scratchcard.js'
@@ -21,7 +22,7 @@ import {
 } from './store.js'
 
 export type ScratchRevealResult =
-  | { ok: true; game: ScratchGame; balance: number; stale?: boolean }
+  | { ok: true; game: ScratchGame; balance: number; stale?: boolean; completed?: boolean }
   | {
       ok: false
       reason: 'not_found' | 'forbidden' | 'expired' | 'already_revealed' | 'conflict'
@@ -104,7 +105,7 @@ export async function startScratchcard(
     }
   }
 
-  const retryAfterMs = await cooldownRemaining(db, input.groupId, now)
+  const retryAfterMs = await cooldownRemaining(db, input.groupId, 'scratchcard', now)
   if (retryAfterMs > 0) return { ok: false, reason: 'cooldown', retryAfterMs }
 
   const balance = await getBalance(db, input.groupId, input.userId)
@@ -117,6 +118,7 @@ export async function startScratchcard(
   const guard = gameStartGuard({
     groupId: input.groupId,
     userId: input.userId,
+    gameType: 'scratchcard',
     now,
     chipsEnabled: cfg.chips_enabled,
     bet,
@@ -143,7 +145,7 @@ export async function startScratchcard(
         bet,
         chipsEnabled,
         cfg.scratchcard_timeout_seconds,
-        cfg.blackjack_cooldown_seconds,
+        cfg.scratchcard_cooldown_seconds,
         now,
         now,
         expiresAt,
@@ -197,7 +199,7 @@ export async function startScratchcard(
     const current = await getActiveGame(db, input.groupId)
     const latestBalance = await getBalance(db, input.groupId, input.userId)
     if (!current) {
-      const remaining = await cooldownRemaining(db, input.groupId, now)
+      const remaining = await cooldownRemaining(db, input.groupId, 'scratchcard', now)
       if (remaining > 0) return { ok: false, reason: 'cooldown', retryAfterMs: remaining }
     }
     return {
@@ -229,158 +231,175 @@ export async function revealScratchcard(
     groupId: string
     userId: string
     gameId: string
-    expectedVersion: number
     cellIndex: number
   },
   now: number,
 ): Promise<ScratchRevealResult> {
-  const current = await getGame(db, input.gameId)
-  if (!current) return { ok: false, reason: 'not_found' }
-  if (current.game_type !== 'scratchcard') return { ok: false, reason: 'conflict' }
-  if (current.group_id !== input.groupId || current.user_id !== input.userId) {
-    return { ok: false, reason: 'forbidden', game: current }
-  }
+  const maxAttempts = SCRATCHCARD_CELL_COUNT + 1
 
-  const currentBalance = await getBalance(db, input.groupId, input.userId)
-  if (current.status === 'playing' && current.expires_at <= now) {
-    const expired = await expireScratchcard(db, current.game_id, now)
-    const game = expired ?? await getScratchGame(db, current.game_id) ?? current
-    if (game.result === 'timeout') {
-      return { ok: false, reason: 'expired', game, balance: await getBalance(db, input.groupId, input.userId) }
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const loaded = await getGame(db, input.gameId)
+    if (!loaded) return { ok: false, reason: 'not_found' }
+    if (loaded.game_type !== 'scratchcard') return { ok: false, reason: 'conflict' }
+    if (loaded.group_id !== input.groupId || loaded.user_id !== input.userId) {
+      return { ok: false, reason: 'forbidden', game: loaded }
     }
-    return { ok: true, game, balance: await getBalance(db, input.groupId, input.userId), stale: true }
-  }
 
-  if (current.status === 'finished' || current.version !== input.expectedVersion) {
-    return { ok: true, game: current, balance: currentBalance, stale: true }
-  }
+    const current = loaded
+    const currentBalance = await getBalance(db, input.groupId, input.userId)
+    if (current.status === 'playing' && current.expires_at <= now) {
+      const expired = await expireScratchcard(db, current.game_id, now)
+      const game = expired ?? await getScratchGame(db, current.game_id)
+      if (!game) return { ok: false, reason: 'not_found' }
+      if (game.result === 'timeout') {
+        return { ok: false, reason: 'expired', game, balance: await getBalance(db, input.groupId, input.userId) }
+      }
+      if (game.status === 'finished') {
+        return { ok: true, game, balance: await getBalance(db, input.groupId, input.userId), stale: true }
+      }
+      if (attempt + 1 < maxAttempts) continue
+      return { ok: false, reason: 'conflict', game, balance: await getBalance(db, input.groupId, input.userId) }
+    }
 
-  const target = current.state.cells[input.cellIndex]
-  if (!target) return { ok: false, reason: 'conflict', game: current, balance: currentBalance }
-  if (target.revealed) {
-    return { ok: false, reason: 'already_revealed', game: current, balance: currentBalance }
-  }
+    if (current.status === 'finished') {
+      return { ok: true, game: current, balance: currentBalance, stale: true }
+    }
 
-  let nextState: ScratchState
-  try {
-    nextState = revealScratchCell(current.state, input.cellIndex)
-  } catch {
-    return { ok: false, reason: 'conflict', game: current, balance: currentBalance }
-  }
+    const target = current.state.cells[input.cellIndex]
+    if (!target) return { ok: false, reason: 'conflict', game: current, balance: currentBalance }
+    if (target.revealed) {
+      return { ok: false, reason: 'already_revealed', game: current, balance: currentBalance }
+    }
 
-  const newVersion = current.version + 1
-  const cellPayout = target.prize
-  const newPayout = current.payout + cellPayout
-  const finished = isScratchComplete(nextState)
-  const result: ScratchOutcome | null = finished ? 'complete' : null
-  const expiresAt = now + current.timeout_seconds * 1000
-  const nextStateJson = JSON.stringify(nextState)
-  const statements: DBStatement[] = [
-    {
-      sql: `
-        UPDATE {games}
-        SET state_json = ?, version = ?, payout = ?, status = ?, result = ?,
-            updated_at = ?, expires_at = ?, finished_at = ?
-        WHERE game_id = ?
-          AND group_id = ?
-          AND user_id = ?
-          AND version = ?
-          AND status = 'playing'
-          AND result IS NULL
-          AND expires_at > ?
-          AND state_json = ?
-          AND payout = ?
-          AND json_extract(state_json, ?) = 0
-      `,
-      params: [
-        nextStateJson,
-        newVersion,
-        newPayout,
-        finished ? 'finished' : 'playing',
-        result,
-        now,
-        expiresAt,
-        finished ? now : null,
+    let nextState: ScratchState
+    try {
+      nextState = revealScratchCell(current.state, input.cellIndex)
+    } catch {
+      return { ok: false, reason: 'conflict', game: current, balance: currentBalance }
+    }
+
+    const newVersion = current.version + 1
+    const cellPayout = target.prize
+    const newPayout = current.payout + cellPayout
+    const finished = isScratchComplete(nextState)
+    const result: ScratchOutcome | null = finished ? 'complete' : null
+    const expiresAt = now + current.timeout_seconds * 1000
+    const nextStateJson = JSON.stringify(nextState)
+    const statements: DBStatement[] = [
+      {
+        sql: `
+          UPDATE {games}
+          SET state_json = ?, version = ?, payout = ?, status = ?, result = ?,
+              updated_at = ?, expires_at = ?, finished_at = ?
+          WHERE game_id = ?
+            AND group_id = ?
+            AND user_id = ?
+            AND version = ?
+            AND status = 'playing'
+            AND result IS NULL
+            AND expires_at > ?
+            AND state_json = ?
+            AND payout = ?
+            AND json_extract(state_json, ?) = 0
+        `,
+        params: [
+          nextStateJson,
+          newVersion,
+          newPayout,
+          finished ? 'finished' : 'playing',
+          result,
+          now,
+          expiresAt,
+          finished ? now : null,
+          input.gameId,
+          input.groupId,
+          input.userId,
+          current.version,
+          now,
+          JSON.stringify(current.state),
+          current.payout,
+          `$.cells[${input.cellIndex}].revealed`,
+        ],
+      },
+    ]
+
+    const paidPrize = current.chips_enabled && cellPayout > 0
+    let payoutIndex = -1
+    let rollbackIndex = -1
+    if (paidPrize) {
+      payoutIndex = statements.length
+      statements.push(scratchPrizeStatement(
         input.gameId,
-        input.groupId,
-        input.userId,
-        input.expectedVersion,
+        newVersion,
+        result,
+        cellPayout,
         now,
-        JSON.stringify(current.state),
         current.payout,
-        `$.cells[${input.cellIndex}].revealed`,
-      ],
-    },
-  ]
+        { index: input.cellIndex, prize: cellPayout },
+      ))
+      rollbackIndex = statements.length
+      statements.push(payoutRollbackStatement({
+        game: current,
+        nextState,
+        newVersion,
+        expectedResult: result,
+        expectedPayout: newPayout,
+      }))
+    }
 
-  const paidPrize = current.chips_enabled && cellPayout > 0
-  let payoutIndex = -1
-  let rollbackIndex = -1
-  if (paidPrize) {
-    payoutIndex = statements.length
-    statements.push(scratchPrizeStatement(
-      input.gameId,
-      newVersion,
-      result,
-      cellPayout,
-      now,
-      current.payout,
-      { index: input.cellIndex, prize: cellPayout },
-    ))
-    rollbackIndex = statements.length
-    statements.push(payoutRollbackStatement({
-      game: current,
-      nextState,
-      newVersion,
-      expectedResult: result,
-      expectedPayout: newPayout,
-    }))
-  }
+    const results = await db.batch(statements)
+    if (results[0]?.changes !== 1) {
+      if (attempt + 1 < maxAttempts) continue
 
-  const results = await db.batch(statements)
-  if (results[0]?.changes !== 1) {
+      const game = await getScratchGame(db, input.gameId)
+      if (!game) return { ok: false, reason: 'not_found' }
+      if (game.group_id !== input.groupId || game.user_id !== input.userId) {
+        return { ok: false, reason: 'forbidden', game }
+      }
+      const balance = await getBalance(db, input.groupId, input.userId)
+      if (game.status === 'playing' && game.expires_at <= now) {
+        const expired = await expireScratchcard(db, game.game_id, now)
+        const latest = expired ?? game
+        return {
+          ok: false,
+          reason: latest.result === 'timeout' ? 'expired' : 'conflict',
+          game: latest,
+          balance: await getBalance(db, input.groupId, input.userId),
+        }
+      }
+      if (game.status === 'finished') return { ok: true, game, balance, stale: true }
+      if (game.state.cells[input.cellIndex]?.revealed) {
+        return { ok: false, reason: 'already_revealed', game, balance }
+      }
+      return { ok: false, reason: 'conflict', game, balance }
+    }
+
+    if (paidPrize) {
+      if (results[payoutIndex]?.changes !== 1) {
+        if (results[rollbackIndex]?.changes !== 1) throw new Error('刮刮卡奖金写入失败，且未能恢复原牌局')
+        const game = await getScratchGame(db, input.gameId)
+        return {
+          ok: false,
+          reason: 'conflict',
+          game: game ?? undefined,
+          balance: await getBalance(db, input.groupId, input.userId),
+        }
+      }
+      if (results[rollbackIndex]?.changes !== 0) throw new Error('刮刮卡奖金补偿误回滚了已入账的牌局')
+    }
+
+    const completed = results[0]?.changes === 1 && finished && result === 'complete'
     const game = await getScratchGame(db, input.gameId)
     if (!game) return { ok: false, reason: 'not_found' }
-    if (game.group_id !== input.groupId || game.user_id !== input.userId) {
-      return { ok: false, reason: 'forbidden', game }
+    return {
+      ok: true,
+      game,
+      balance: await getBalance(db, input.groupId, input.userId),
+      ...(completed ? { completed: true } : {}),
     }
-    const balance = await getBalance(db, input.groupId, input.userId)
-    if (game.status === 'playing' && game.expires_at <= now) {
-      const expired = await expireScratchcard(db, game.game_id, now)
-      const latest = expired ?? game
-      return {
-        ok: false,
-        reason: latest.result === 'timeout' ? 'expired' : 'conflict',
-        game: latest,
-        balance: await getBalance(db, input.groupId, input.userId),
-      }
-    }
-    if (game.status === 'finished' || game.version !== input.expectedVersion) {
-      return { ok: true, game, balance, stale: true }
-    }
-    if (game.state.cells[input.cellIndex]?.revealed) {
-      return { ok: false, reason: 'already_revealed', game, balance }
-    }
-    return { ok: false, reason: 'conflict', game, balance }
   }
 
-  if (paidPrize) {
-    if (results[payoutIndex]?.changes !== 1) {
-      if (results[rollbackIndex]?.changes !== 1) throw new Error('刮刮卡奖金写入失败，且未能恢复原牌局')
-      const game = await getScratchGame(db, input.gameId)
-      return {
-        ok: false,
-        reason: 'conflict',
-        game: game ?? undefined,
-        balance: await getBalance(db, input.groupId, input.userId),
-      }
-    }
-    if (results[rollbackIndex]?.changes !== 0) throw new Error('刮刮卡奖金补偿误回滚了已入账的牌局')
-  }
-
-  const game = await getScratchGame(db, input.gameId)
-  if (!game) return { ok: false, reason: 'not_found' }
-  return { ok: true, game, balance: await getBalance(db, input.groupId, input.userId) }
+  return { ok: false, reason: 'conflict' }
 }
 
 export async function expireScratchcard(

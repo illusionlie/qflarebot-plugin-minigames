@@ -110,6 +110,7 @@ async function renderBusyGame(
     balance: latestBalance,
     interactive: isOwner,
     chipsCurrentlyEnabled: ctx.config.chips_enabled,
+    showProgress: true,
     note: isOwner ? '你已有一局正在进行。' : '本群已有游戏正在进行，仅开局者可以操作。',
   })
 }
@@ -192,6 +193,7 @@ export function scratchcardCommand(input: CommandInput<Config>): Promise<Outgoin
       balance: result.balance,
       interactive: result.game.status === 'playing',
       chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      showProgress: false,
     })
   })
 }
@@ -211,6 +213,7 @@ export function statusCommand(input: CommandInput<Config>): Promise<OutgoingMess
       balance,
       interactive: game.status === 'playing' && isOwner,
       chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      showProgress: true,
       note: game.status === 'playing' && !isOwner ? '仅开局者可以操作这局游戏。' : undefined,
     })
   })
@@ -232,6 +235,7 @@ export function scratchcardStatusCommand(input: CommandInput<Config>): Promise<O
       balance,
       interactive: game.status === 'playing' && isOwner,
       chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      showProgress: true,
       note: game.status === 'playing' && !isOwner ? '仅开局者可以操作这张刮刮卡。' : undefined,
     })
   })
@@ -319,7 +323,6 @@ function parseButtonPayload(buttonId: string, data: string): ButtonPayload | und
 
 interface ScratchcardButtonPayload {
   gameId: string
-  version: number
   cellIndex: number
 }
 
@@ -330,15 +333,28 @@ function parseScratchcardButtonPayload(
   const match = /^sc_cell_([0-8])$/.exec(buttonId)
   if (!match || data.length > 64) return undefined
   const parts = data.split(':')
-  if (parts.length !== 4 || parts[0] !== 'sc') return undefined
-  const [, gameId, versionText, indexText] = parts
+  if (parts[0] !== 'sc') return undefined
+
+  let gameId: string
+  let indexText: string
+  if (parts.length === 3) {
+    [, gameId = '', indexText = ''] = parts
+  } else if (parts.length === 4) {
+    const [, legacyGameId = '', versionText = '', legacyIndexText = ''] = parts
+    if (!versionText || !/^[1-9]\d*$/.test(versionText)) return undefined
+    const version = Number(versionText)
+    if (!Number.isSafeInteger(version)) return undefined
+    gameId = legacyGameId
+    indexText = legacyIndexText
+  } else {
+    return undefined
+  }
+
   if (!gameId || !GAME_ID_PATTERN.test(gameId)) return undefined
-  if (!versionText || !/^[1-9]\d*$/.test(versionText)) return undefined
   if (!indexText || !/^[0-8]$/.test(indexText)) return undefined
-  const version = Number(versionText)
   const cellIndex = Number(indexText)
-  if (!Number.isSafeInteger(version) || cellIndex !== Number(match[1])) return undefined
-  return { gameId, version, cellIndex }
+  if (cellIndex !== Number(match[1])) return undefined
+  return { gameId, cellIndex }
 }
 
 async function sendButtonMessage(
@@ -444,60 +460,43 @@ export async function scratchcardButton(input: ButtonInput<Config>): Promise<Out
     const game = await getGame(ctx.db, payload.gameId)
     if (!game || game.game_type !== 'scratchcard') return 1
     if (game.group_id !== session.targetId || game.user_id !== session.userId) return 4
-
-    const balance = await getBalance(ctx.db, session.targetId, session.userId)
-    if (game.status === 'finished') {
-      await sendButtonMessage(input, renderScratchcard(game, {
-        now,
-        balance,
-        interactive: false,
-        chipsCurrentlyEnabled: ctx.config.chips_enabled,
-        note: '这局已经结束，旧按钮不会再次结算。',
-      }))
-      return undefined
-    }
+    if (game.status === 'finished') return 3
 
     const result = await revealScratchcard(ctx.db, {
       groupId: session.targetId,
       userId: session.userId,
       gameId: payload.gameId,
-      expectedVersion: payload.version,
       cellIndex: payload.cellIndex,
     }, now)
 
     if (!result.ok) {
-      if (result.game) {
-        const note = result.reason === 'expired'
-          ? '这局已经超时，未刮的格子已自动刮完。'
-          : result.reason === 'already_revealed'
-            ? '这格已经刮过了，不会重复结算。'
-            : result.reason === 'forbidden'
-              ? '只有开局者可以操作这张刮刮卡。'
-              : '刮刮卡状态刚刚发生变化，请再看一眼最新结果。'
-        await sendButtonMessage(input, renderScratchcard(result.game, {
-          now,
-          balance: result.balance ?? balance,
-          interactive: result.game.status === 'playing',
-          chipsCurrentlyEnabled: ctx.config.chips_enabled,
-          note,
-        }))
-        return undefined
+      switch (result.reason) {
+        case 'not_found':
+          return 1
+        case 'forbidden':
+          return 4
+        case 'conflict':
+          return 2
+        case 'already_revealed':
+        case 'expired':
+          return 3
       }
-      return result.reason === 'forbidden' ? 4 : 1
     }
 
-    await sendButtonMessage(input, renderScratchcard(result.game, {
-      now,
-      balance: result.balance,
-      interactive: result.game.status === 'playing',
-      chipsCurrentlyEnabled: ctx.config.chips_enabled,
-      note: result.stale ? '操作太快，已按最新状态展示。' : undefined,
-    }))
-    return undefined
+    if (result.completed) {
+      return renderScratchcard(result.game, {
+        now,
+        balance: result.balance,
+        interactive: false,
+        chipsCurrentlyEnabled: ctx.config.chips_enabled,
+        showProgress: true,
+      })
+    }
+    if (result.game.status === 'finished') return 3
+    return result.stale ? 2 : undefined
   } catch (error) {
     ctxLoggerError(input.ctx, error)
-    await sendButtonMessage(input, '处理刮刮卡操作时出错，请用 /刮刮卡 状态 确认当前状态。')
-    return undefined
+    return 1
   }
 }
 

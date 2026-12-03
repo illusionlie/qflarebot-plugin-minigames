@@ -140,7 +140,7 @@
       "chips_enabled": {
         "type": "boolean",
         "title": "启用筹码系统",
-        "description": "开启后小游戏需要下注；关闭后新局免费，余额和签到记录会保留。",
+        "description": "开启后小游戏需要下注；关闭时新局免费，余额和签到记录会保留。",
         "default": true
       },
       "checkin_reward": {
@@ -193,8 +193,8 @@
       },
       "blackjack_cooldown_seconds": {
         "type": "integer",
-        "title": "全群局间冷却（秒）",
-        "description": "21 点与刮刮卡共用的局间冷却秒数，按每局开局时的快照计算。",
+        "title": "21 点局间冷却（秒）",
+        "description": "21 点专属的局间冷却秒数，按每局开局时的快照计算。",
         "default": 10,
         "minimum": 0,
         "maximum": 86400
@@ -214,6 +214,14 @@
         "default": 300,
         "minimum": 30,
         "maximum": 86400
+      },
+      "scratchcard_cooldown_seconds": {
+        "type": "integer",
+        "title": "刮刮卡局间冷却（秒）",
+        "description": "刮刮卡专属的局间冷却秒数，按每局开局时的快照计算。",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 86400
       }
     }
   },
@@ -227,6 +235,7 @@
     "blackjack_timeout_seconds": 300,
     "blackjack_cooldown_seconds": 10,
     "scratchcard_cost": 10,
-    "scratchcard_timeout_seconds": 300
+    "scratchcard_timeout_seconds": 300,
+    "scratchcard_cooldown_seconds": 10
   }
 }

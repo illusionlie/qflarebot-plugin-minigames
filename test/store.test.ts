@@ -393,9 +393,20 @@ describe('21 点持久化与资金安全', () => {
   })
 
   it('建表幂等，并校验配置与下注', async () => {
-    const { db } = await setup()
+    const { db, raw } = await setup()
     await initSchema(db)
     await initSchema(db)
+
+    const indexName = db.table('games_group_type_finished_recent')
+    const indexColumns = raw.prepare(`PRAGMA index_info(${indexName})`).all() as Array<{ name: string }>
+    expect(indexColumns.map((column) => column.name)).toEqual([
+      'group_id', 'game_type', 'finished_at', 'game_id',
+    ])
+    const indexList = raw.prepare(`PRAGMA index_list(${db.table('games')})`).all() as Array<{
+      name: string
+      partial: number
+    }>
+    expect(indexList.find((index) => index.name === indexName)?.partial).toBe(1)
 
     await expect(startBlackjack(db, {
       ...defaultConfig, blackjack_min_bet: 200, blackjack_default_bet: 100,

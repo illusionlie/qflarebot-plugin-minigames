@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BlackjackState } from '../src/blackjack.js'
+import type { PluginDB } from '@qqbot/sdk'
 import { getBalance } from '../src/chips.js'
 import { defaultConfig, type Config } from '../src/config.js'
 import { expireActiveGame } from '../src/game-lifecycle.js'
@@ -88,7 +88,6 @@ async function revealOk(
     groupId: game.group_id,
     userId: game.user_id,
     gameId: game.game_id,
-    expectedVersion: game.version,
     cellIndex,
   }, now)
   expect(result.ok).toBe(true)
@@ -100,14 +99,6 @@ async function replaceState(
   db: SqliteTestDB['db'],
   gameId: string,
   state: ScratchState,
-): Promise<void> {
-  await db.run('UPDATE {games} SET state_json = ? WHERE game_id = ?', JSON.stringify(state), gameId)
-}
-
-async function replaceBlackjackState(
-  db: SqliteTestDB['db'],
-  gameId: string,
-  state: BlackjackState,
 ): Promise<void> {
   await db.run('UPDATE {games} SET state_json = ? WHERE game_id = ?', JSON.stringify(state), gameId)
 }
@@ -217,39 +208,78 @@ describe('刮刮卡持久化与资金安全', () => {
     }, 2_002, () => 0.5)).resolves.toMatchObject({ ok: false, reason: 'busy', game: { game_id: blackjack.game.game_id } })
   })
 
-  it('结束任何一种游戏都触发共享冷却快照', async () => {
+  it('21 点与刮刮卡互不触发冷却，同类型仍按自己的快照冷却', async () => {
     const { db } = await setup()
-    const cfg = { ...defaultConfig }
-    await seed(db, 'group-a', 'user-a', 100)
-    await seed(db, 'group-a', 'user-b', 100, 'seed:group-a:user-b')
+    const cfg = { ...defaultConfig, chips_enabled: false }
     const scratch = await startOk(db, cfg, 'group-a', 'user-a', 1_000, () => 0.5)
     await db.run('UPDATE {games} SET expires_at = ? WHERE game_id = ?', 1_999, scratch.game.game_id)
     await expireScratchcard(db, scratch.game.game_id, 2_000)
 
-    await expect(startBlackjack(db, cfg, {
-      groupId: 'group-a', userId: 'user-b', userName: 'B',
-    }, 2_001, () => 0)).resolves.toEqual({ ok: false, reason: 'cooldown', retryAfterMs: 9_999 })
-
     const blackjack = await startBlackjack(db, cfg, {
-      groupId: 'group-a', userId: 'user-b', userName: 'B',
-    }, 12_000, () => 0.5)
-    expect(blackjack.ok).toBe(true)
+      groupId: 'group-a', userId: 'user-a', userName: 'A',
+    }, 2_001, () => 0.5)
+    expect(blackjack).toMatchObject({ ok: true, game: { game_type: 'blackjack', cooldown_seconds: 10 } })
     if (!blackjack.ok) return
-    await replaceBlackjackState(db, blackjack.game.game_id, {
-      deck: [], player: ['10S', '9H'], dealer: ['10H', '7C'], actions: 0, doubled: false,
-    })
-    const finished = await applyBlackjackAction(db, cfg, {
-      groupId: 'group-a', userId: 'user-b', gameId: blackjack.game.game_id,
-      expectedVersion: 1, action: 'stand',
-    }, 12_001)
-    expect(finished.ok).toBe(true)
+    await db.run('UPDATE {games} SET expires_at = ? WHERE game_id = ?', 2_001, blackjack.game.game_id)
+    await expireGroup(db, 'group-a', 2_002)
 
     await expect(startScratchcard(db, cfg, {
       groupId: 'group-a', userId: 'user-a', userName: 'A',
-    }, 12_002, () => 0.5)).resolves.toEqual({ ok: false, reason: 'cooldown', retryAfterMs: 9_999 })
+    }, 2_003, () => 0.5)).resolves.toEqual({ ok: false, reason: 'cooldown', retryAfterMs: 9_997 })
+
+    const nextScratch = await startOk(db, cfg, 'group-a', 'user-a', 12_000, () => 0.5)
+    await db.run('UPDATE {games} SET expires_at = ? WHERE game_id = ?', 11_999, nextScratch.game.game_id)
+    await expireScratchcard(db, nextScratch.game.game_id, 12_001)
+
+    await expect(startBlackjack(db, cfg, {
+      groupId: 'group-a', userId: 'user-a', userName: 'A',
+    }, 12_002, () => 0.5)).resolves.toMatchObject({ ok: true, game: { game_type: 'blackjack' } })
   })
 
-  it('冷却预检后若刚产生结束局，原子 INSERT 守卫仍阻止刮刮卡且不扣注', async () => {
+  it('两种游戏分别读取自己的结束局冷却快照', async () => {
+    const { db } = await setup()
+    const cfg = {
+      ...defaultConfig,
+      chips_enabled: false,
+      blackjack_cooldown_seconds: 30,
+      scratchcard_cooldown_seconds: 7,
+    }
+    const scratch = await startOk(db, cfg, 'group-a', 'user-a', 1_000, () => 0.5)
+    await db.run('UPDATE {games} SET expires_at = ? WHERE game_id = ?', 1_999, scratch.game.game_id)
+    await expireScratchcard(db, scratch.game.game_id, 2_000)
+
+    const blackjack = await startBlackjack(db, cfg, {
+      groupId: 'group-a', userId: 'user-a', userName: 'A',
+    }, 2_001, () => 0.5)
+    expect(blackjack.ok).toBe(true)
+    if (!blackjack.ok) return
+    await db.run('UPDATE {games} SET expires_at = ? WHERE game_id = ?', 2_001, blackjack.game.game_id)
+    await expireGroup(db, 'group-a', 2_002)
+
+    const shortened = {
+      ...cfg,
+      blackjack_cooldown_seconds: 0,
+      scratchcard_cooldown_seconds: 0,
+    }
+    await expect(startScratchcard(db, shortened, {
+      groupId: 'group-a', userId: 'user-a', userName: 'A',
+    }, 2_003, () => 0.5)).resolves.toEqual({ ok: false, reason: 'cooldown', retryAfterMs: 6_997 })
+    await expect(startBlackjack(db, shortened, {
+      groupId: 'group-a', userId: 'user-a', userName: 'A',
+    }, 2_003, () => 0.5)).resolves.toEqual({ ok: false, reason: 'cooldown', retryAfterMs: 29_999 })
+
+    const nextScratch = await startOk(db, shortened, 'group-a', 'user-a', 9_000, () => 0.5)
+    expect(nextScratch.game.cooldown_seconds).toBe(0)
+    await db.run('UPDATE {games} SET expires_at = ? WHERE game_id = ?', 8_999, nextScratch.game.game_id)
+    await expireScratchcard(db, nextScratch.game.game_id, 9_000)
+
+    const nextBlackjack = await startBlackjack(db, shortened, {
+      groupId: 'group-a', userId: 'user-a', userName: 'A',
+    }, 32_002, () => 0.5)
+    expect(nextBlackjack).toMatchObject({ ok: true, game: { cooldown_seconds: 0 } })
+  })
+
+  it('冷却预检后若刚产生同类型结束局，原子 INSERT 守卫仍阻止刮刮卡且不扣注', async () => {
     const { db } = await setup()
     await seed(db, 'group-a', 'user-a', 100)
     const now = 2_000
@@ -263,11 +293,22 @@ describe('刮刮卡持久化与资金安全', () => {
             game_id, group_id, user_id, user_name, game_type, status, version, state_json,
             bet, chips_enabled, extra_charged, timeout_seconds, cooldown_seconds, result, payout,
             created_at, updated_at, expires_at, finished_at
-          ) VALUES (?, ?, ?, ?, 'blackjack', 'finished', 1, ?, 0, 0, 0, 300, 10, 'loss', 0, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, 'scratchcard', 'finished', 1, ?, 0, 0, 0, 300, 10, 'timeout', 0, ?, ?, ?, ?)`,
           'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
           'group-a', 'user-a', 'A',
+          JSON.stringify({ cells: Array.from({ length: 9 }, () => ({ prize: 0, symbol: '🍋', revealed: true })) }),
+          now - 3, now - 2, now - 2, now - 2,
+        )
+        await db.run(
+          `INSERT INTO {games} (
+            game_id, group_id, user_id, user_name, game_type, status, version, state_json,
+            bet, chips_enabled, extra_charged, timeout_seconds, cooldown_seconds, result, payout,
+            created_at, updated_at, expires_at, finished_at
+          ) VALUES (?, ?, ?, ?, 'blackjack', 'finished', 1, ?, 0, 0, 0, 300, 999, 'loss', 0, ?, ?, ?, ?)`,
+          'ffffffff-ffff-4fff-8fff-ffffffffffff',
+          'group-a', 'user-a', 'A',
           JSON.stringify({ deck: [], player: [], dealer: [], actions: 0, doubled: false }),
-          now - 1, now, now - 1, now,
+          now - 2, now - 1, now - 1, now - 1,
         )
       }
       return originalBatch(statements)
@@ -275,7 +316,7 @@ describe('刮刮卡持久化与资金安全', () => {
 
     await expect(startScratchcard(db, defaultConfig, {
       groupId: 'group-a', userId: 'user-a', userName: 'A',
-    }, now, () => 0.5)).resolves.toEqual({ ok: false, reason: 'cooldown', retryAfterMs: 10_000 })
+    }, now, () => 0.5)).resolves.toEqual({ ok: false, reason: 'cooldown', retryAfterMs: 9_998 })
     expect(await getActiveGame(db, 'group-a')).toBeNull()
     expect(await getBalance(db, 'group-a', 'user-a')).toBe(100)
     expect(await ledgerRows(db, 'group-a', 'user-a')).toEqual([])
@@ -302,10 +343,10 @@ describe('刮刮卡持久化与资金安全', () => {
     const started = await startOk(db, { ...defaultConfig, chips_enabled: false }, 'group-a', 'user-a', 1_000, () => 0.5)
 
     await expect(revealScratchcard(db, {
-      groupId: 'group-a', userId: 'user-a', gameId: 'missing', expectedVersion: 1, cellIndex: 0,
+      groupId: 'group-a', userId: 'user-a', gameId: 'missing', cellIndex: 0,
     }, 2_000)).resolves.toMatchObject({ ok: false, reason: 'not_found' })
     await expect(revealScratchcard(db, {
-      groupId: 'group-a', userId: 'user-b', gameId: started.game.game_id, expectedVersion: 1, cellIndex: 0,
+      groupId: 'group-a', userId: 'user-b', gameId: started.game.game_id, cellIndex: 0,
     }, 2_000)).resolves.toMatchObject({ ok: false, reason: 'forbidden' })
     await expect(applyBlackjackAction(db, defaultConfig, {
       groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
@@ -314,7 +355,7 @@ describe('刮刮卡持久化与资金安全', () => {
     expect((await getGame(db, started.game.game_id))).toMatchObject({ version: 1, status: 'playing' })
   })
 
-  it('有效刮格重置超时，重复格不修改，旧版本返回 stale', async () => {
+  it('有效刮格重置超时，重复格不修改，旧牌面对象仍可刮其他格', async () => {
     const { db } = await setup()
     const started = await startOk(db, { ...defaultConfig, chips_enabled: false }, 'group-a', 'user-a', 1_000, () => 0.5)
     const revealed = await revealOk(db, started.game, 0, 2_000)
@@ -322,22 +363,19 @@ describe('刮刮卡持久化与资金安全', () => {
 
     const duplicate = await revealScratchcard(db, {
       groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-      expectedVersion: 2, cellIndex: 0,
+      cellIndex: 0,
     }, 2_001)
     expect(duplicate).toMatchObject({ ok: false, reason: 'already_revealed', game: { version: 2 } })
 
-    const stale = await revealScratchcard(db, {
-      groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-      expectedVersion: 1, cellIndex: 1,
-    }, 2_002)
-    expect(stale).toMatchObject({ ok: true, stale: true, game: { version: 2 } })
-    expect((await getGame(db, started.game.game_id))).toMatchObject({ version: 2, updated_at: 2_000 })
+    const second = await revealOk(db, started.game, 1, 2_002)
+    expect(second).toMatchObject({ version: 3, status: 'playing', updated_at: 2_002 })
+    expect(second.state.cells.filter((cell) => cell.revealed)).toHaveLength(2)
 
     const invalid = await revealScratchcard(db, {
       groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-      expectedVersion: 2, cellIndex: 9,
+      cellIndex: 9,
     }, 2_003)
-    expect(invalid).toMatchObject({ ok: false, reason: 'conflict', game: { version: 2 } })
+    expect(invalid).toMatchObject({ ok: false, reason: 'conflict', game: { version: 3 } })
   })
 
   it('第 9 格完成结算，单格奖金绑定实际格子且旧按钮不再发奖', async () => {
@@ -352,8 +390,17 @@ describe('刮刮卡持久化与资金安全', () => {
       })),
     })
 
-    const finished = await revealOk(db, started.game, 8, 2_000)
-    expect(finished).toMatchObject({ status: 'finished', result: 'complete', version: 2, payout: 30, finished_at: 2_000 })
+    const result = await revealScratchcard(db, {
+      groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
+      cellIndex: 8,
+    }, 2_000)
+    expect(result).toMatchObject({
+      ok: true,
+      completed: true,
+      game: { status: 'finished', result: 'complete', version: 2, payout: 30, finished_at: 2_000 },
+    })
+    if (!result.ok) return
+    const finished = result.game
     expect(finished.state.cells.every((cell) => cell.revealed)).toBe(true)
     expect(await getBalance(db, 'group-a', 'user-a')).toBe(120)
     expect(await ledgerRows(db, 'group-a', 'user-a')).toEqual([
@@ -363,9 +410,10 @@ describe('刮刮卡持久化与资金安全', () => {
 
     const duplicate = await revealScratchcard(db, {
       groupId: 'group-a', userId: 'user-a', gameId: finished.game_id,
-      expectedVersion: 2, cellIndex: 8,
+      cellIndex: 8,
     }, 2_001)
     expect(duplicate).toMatchObject({ ok: true, stale: true, game: { version: 2 } })
+    expect(duplicate.ok && duplicate.completed).not.toBe(true)
     expect(await getBalance(db, 'group-a', 'user-a')).toBe(120)
   })
 
@@ -376,29 +424,79 @@ describe('刮刮卡持久化与资金安全', () => {
 
     const results = await Promise.all([0, 1].map(() => revealScratchcard(db, {
       groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-      expectedVersion: 1, cellIndex: 0,
+      cellIndex: 0,
     }, 2_000)))
 
     expect(results.filter((result) => result.ok && !result.stale)).toHaveLength(1)
+    expect(results.filter((result) => !result.ok && result.reason === 'already_revealed')).toHaveLength(1)
     expect((await getGame(db, started.game.game_id))).toMatchObject({ version: 2 })
     expect(await ledgerRows(db, 'group-a', 'user-a')).toHaveLength(2)
     expect(await getBalance(db, 'group-a', 'user-a')).toBe(120)
   })
 
-  it('并发刮不同格也只有一个旧版本可以提交', async () => {
+  it('并发刮不同格基于最新状态重试，两格都成功', async () => {
     const { db } = await setup()
     const started = await startOk(db, { ...defaultConfig, chips_enabled: false }, 'group-a', 'user-a', 1_000, () => 0.5)
 
     const results = await Promise.all([0, 1].map((cellIndex) => revealScratchcard(db, {
       groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-      expectedVersion: 1, cellIndex,
+      cellIndex,
     }, 2_000)))
 
-    expect(results.filter((result) => result.ok && !result.stale)).toHaveLength(1)
+    expect(results.filter((result) => result.ok && !result.stale)).toHaveLength(2)
+    expect(results.filter((result) => result.ok && result.completed)).toHaveLength(0)
     const game = await getGame(db, started.game.game_id)
-    expect(game?.version).toBe(2)
+    expect(game?.version).toBe(3)
     if (game?.game_type !== 'scratchcard') throw new Error('类型错误')
-    expect(game.state.cells.filter((cell) => cell.revealed)).toHaveLength(1)
+    expect(game.state.cells.filter((cell) => cell.revealed)).toHaveLength(2)
+  })
+
+  it('并发终局只有本次完成牌局的请求返回 completed', async () => {
+    const { db } = await setup()
+    const started = await startOk(db, { ...defaultConfig, chips_enabled: false }, 'group-a', 'user-a', 1_000, () => 0.5)
+    await replaceState(db, started.game.game_id, {
+      cells: Array.from({ length: 9 }, (_, index) => ({
+        prize: 0,
+        symbol: '🍋',
+        revealed: index < 7,
+      })),
+    })
+
+    let gameReads = 0
+    let markPostCommitRead!: () => void
+    let releasePostCommitRead!: () => void
+    const postCommitRead = new Promise<void>((resolve) => { markPostCommitRead = resolve })
+    const postCommitGate = new Promise<void>((resolve) => { releasePostCommitRead = resolve })
+    const racingDb: PluginDB = {
+      ...db,
+      async first<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | null> {
+        if (/FROM \{games\} WHERE game_id = \?/.test(sql)) {
+          gameReads += 1
+          if (gameReads === 2) {
+            markPostCommitRead()
+            await postCommitGate
+          }
+        }
+        return db.first<T>(sql, ...params)
+      },
+    }
+
+    const firstPromise = revealScratchcard(racingDb, {
+      groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
+      cellIndex: 7,
+    }, 2_000)
+    await postCommitRead
+    const second = await revealScratchcard(db, {
+      groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
+      cellIndex: 8,
+    }, 2_001)
+    releasePostCommitRead()
+    const first = await firstPromise
+
+    expect(first).toMatchObject({ ok: true, game: { status: 'finished', version: 3 } })
+    expect(first.ok && first.completed).not.toBe(true)
+    expect(second).toMatchObject({ ok: true, completed: true, game: { status: 'finished', version: 3 } })
+    expect([first, second].filter((result) => result.ok && result.completed === true)).toHaveLength(1)
   })
 
   it('超时自动刮完，只合并剩余奖金且重复执行幂等', async () => {
@@ -432,7 +530,7 @@ describe('刮刮卡持久化与资金安全', () => {
 
     const result = await revealScratchcard(db, {
       groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-      expectedVersion: 1, cellIndex: 0,
+      cellIndex: 0,
     }, 2_000)
 
     expect(result).toMatchObject({ ok: false, reason: 'expired', game: { result: 'timeout', version: 2 } })
@@ -450,7 +548,7 @@ describe('刮刮卡持久化与资金安全', () => {
       expireScratchcard(db, started.game.game_id, 2_000),
       revealScratchcard(db, {
         groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-        expectedVersion: 1, cellIndex: 0,
+        cellIndex: 0,
       }, 2_000),
     ])
 
@@ -484,7 +582,7 @@ describe('刮刮卡持久化与资金安全', () => {
 
     const result = await revealScratchcard(db, {
       groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-      expectedVersion: 1, cellIndex: 0,
+      cellIndex: 0,
     }, 2_000)
 
     expect(result).toMatchObject({ ok: false, reason: 'conflict', game: { version: 1, payout: 0, status: 'playing' } })
@@ -524,7 +622,7 @@ describe('刮刮卡持久化与资金安全', () => {
 
     await expect(revealScratchcard(db, {
       groupId: 'group-a', userId: 'user-a', gameId: started.game.game_id,
-      expectedVersion: 1, cellIndex: 0,
+      cellIndex: 0,
     }, 2_000)).rejects.toThrow('未能恢复原牌局')
     expect(await getGame(db, started.game.game_id)).toMatchObject({ version: 2, payout: 30, status: 'playing' })
     expect(await getBalance(db, 'group-a', 'user-a')).toBe(90)

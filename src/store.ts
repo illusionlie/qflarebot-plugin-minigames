@@ -172,6 +172,9 @@ export async function initSchema(db: PluginDB): Promise<void> {
     CREATE INDEX IF NOT EXISTS {games_group_finished_recent}
       ON {games}(group_id, finished_at DESC) WHERE status = 'finished';
 
+    CREATE INDEX IF NOT EXISTS {games_group_type_finished_recent}
+      ON {games}(group_id, game_type, finished_at DESC, game_id DESC) WHERE status = 'finished';
+
     CREATE TABLE IF NOT EXISTS {chip_ledger} (
       group_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
@@ -224,7 +227,7 @@ export async function startBlackjack(
     }
   }
 
-  const retryAfterMs = await cooldownRemaining(db, input.groupId, now)
+  const retryAfterMs = await cooldownRemaining(db, input.groupId, 'blackjack', now)
   if (retryAfterMs > 0) return { ok: false, reason: 'cooldown', retryAfterMs }
 
   const balance = await getBalance(db, input.groupId, input.userId)
@@ -240,6 +243,7 @@ export async function startBlackjack(
   const guard = gameStartGuard({
     groupId: input.groupId,
     userId: input.userId,
+    gameType: 'blackjack',
     now,
     chipsEnabled: cfg.chips_enabled,
     bet,
@@ -346,7 +350,7 @@ export async function startBlackjack(
     const current = await getActiveGame(db, input.groupId)
     const latestBalance = await getBalance(db, input.groupId, input.userId)
     if (!current) {
-      const retryAfterMs = await cooldownRemaining(db, input.groupId, now)
+      const retryAfterMs = await cooldownRemaining(db, input.groupId, 'blackjack', now)
       if (retryAfterMs > 0) return { ok: false, reason: 'cooldown', retryAfterMs }
     }
     return {

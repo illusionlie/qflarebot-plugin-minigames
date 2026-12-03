@@ -76,6 +76,10 @@ describe('minigames commands and buttons', () => {
     return `sc:${gameId}:${version}:${cellIndex}`
   }
 
+  function currentScratchPayload(gameId: string, cellIndex: number): string {
+    return `sc:${gameId}:${cellIndex}`
+  }
+
   it('只允许在群聊中使用游戏命令', async () => {
     const result = await runCommand(plugin, '21点', '', {
       session: { scene: 'c2c', targetId: 'U1', userId: 'U1' },
@@ -219,7 +223,23 @@ describe('minigames commands and buttons', () => {
     expect(await getActiveGame(harness.db, 'G1')).toBeNull()
   })
 
-  it('刮刮卡别名可开局，状态别名只查看刮刮卡并返回九宫格键盘', async () => {
+  it('关闭筹码时初始消息不显示免费提示或资金数据', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const result = await runCommand(plugin, '刮刮卡', '', {
+      session: session(),
+      ctx: options(config),
+    })
+    const text = textOf(result.replies[0])
+    expect(text).toContain('刮刮卡 · 进行中')
+    expect(text).not.toContain('免费局')
+    expect(text).not.toContain('奖金仅展示')
+    expect(text).not.toContain('成本')
+    expect(text).not.toContain('余额')
+    expect(text).not.toContain('累计奖金')
+    expect(text).not.toContain('净收益')
+  })
+
+  it('刮刮卡别名可开局，初始消息简洁且状态别名显示进度', async () => {
     const config = { ...defaultConfig }
     await runCommand(plugin, '签到', '', { session: session(), ctx: options(config) })
     const started = await runCommand(plugin, 'scratchcard', '', {
@@ -231,6 +251,11 @@ describe('minigames commands and buttons', () => {
     expect(textOf(message)).toContain('刮刮卡 · 进行中')
     expect(textOf(message)).toContain('成本：10')
     expect(textOf(message)).toContain('你的余额：90')
+    expect(textOf(message)).not.toContain('进度')
+    expect(textOf(message)).not.toContain('累计奖金')
+    expect(textOf(message)).not.toContain('净收益')
+    expect(textOf(message)).not.toContain('剩余时间')
+    expect(textOf(message)).not.toContain('│')
     if (typeof message === 'string') throw new Error('刮刮卡应返回键盘消息')
     expect(message.keyboard?.content?.rows).toHaveLength(3)
 
@@ -239,6 +264,7 @@ describe('minigames commands and buttons', () => {
       ctx: options(config),
     })
     expect(textOf(status.replies[0])).toContain('进度：0/9')
+    expect(textOf(status.replies[0])).toContain('累计奖金：0')
   })
 
   it('21 点与刮刮卡共享活跃局，忙碌时按实际游戏类型渲染', async () => {
@@ -266,6 +292,7 @@ describe('minigames commands and buttons', () => {
       ctx: options(config),
     })
     expect(textOf(blackjackBusy.replies[0])).toContain('刮刮卡 · 进行中')
+    expect(textOf(blackjackBusy.replies[0])).toContain('进度：0/9')
     expect(textOf(blackjackBusy.replies[0])).toContain('你已有一局正在进行')
   })
 
@@ -329,6 +356,14 @@ describe('minigames commands and buttons', () => {
       { session: session(), ctx: options(config) },
     )
     expect(mismatch.code).toBe(1)
+
+    const currentMismatch = await runButton(
+      plugin,
+      'sc_cell_0',
+      currentScratchPayload(game.game_id, 1),
+      { session: session(), ctx: options(config) },
+    )
+    expect(currentMismatch.code).toBe(1)
   })
 
   it('刮刮卡按钮校验群聊、群与开局者身份', async () => {
@@ -385,57 +420,66 @@ describe('minigames commands and buttons', () => {
     expect(blackjackOnScratch.code).toBe(1)
   })
 
-  it('刮刮卡成功发送新消息，旧版本与重复格只展示最新状态', async () => {
+  it('新三段载荷有效，重复格静默且不回复或主动发送', async () => {
     const config = { ...defaultConfig, chips_enabled: false }
     const game = await startTestScratchcard(config)
-    const first = await runButton(
-      plugin,
-      'sc_cell_0',
-      scratchPayload(game.game_id, game.version, 0),
-      { session: session(), ctx: options(config) },
-    )
-    expect(first.session.replies).toHaveLength(1)
-    expect(textOf(first.session.replies[0])).toContain('进度：1/9')
+    const data = currentScratchPayload(game.game_id, 0)
+    const first = await runButton(plugin, 'sc_cell_0', data, {
+      session: session(),
+      ctx: options(config),
+    })
+    expect(first.code).toBeUndefined()
+    expect(first.session.replies).toHaveLength(0)
+    expect(first.session.sent).toHaveLength(0)
 
-    const stale = await runButton(
-      plugin,
-      'sc_cell_0',
-      scratchPayload(game.game_id, game.version, 0),
-      { session: session(), ctx: options(config) },
-    )
-    expect(textOf(stale.session.replies[0])).toContain('已按最新状态展示')
-    expect(textOf(stale.session.replies[0])).toContain('进度：1/9')
-
-    const current = await latestGame(harness.db, 'G1', 'scratchcard')
-    if (!current || current.game_type !== 'scratchcard') throw new Error('缺少刮刮卡')
-    const repeated = await runButton(
-      plugin,
-      'sc_cell_0',
-      scratchPayload(current.game_id, current.version, 0),
-      { session: session(), ctx: options(config) },
-    )
-    expect(textOf(repeated.session.replies[0])).toContain('这格已经刮过了')
-    expect(textOf(repeated.session.replies[0])).toContain('进度：1/9')
+    const repeated = await runButton(plugin, 'sc_cell_0', data, {
+      session: session(),
+      ctx: options(config),
+    })
+    expect(repeated.code).toBe(3)
+    expect(repeated.session.replies).toHaveLength(0)
+    expect(repeated.session.sent).toHaveLength(0)
+    expect(await latestGame(harness.db, 'G1', 'scratchcard')).toMatchObject({
+      status: 'playing',
+      version: 2,
+    })
   })
 
-  it('刮刮卡按钮回复失败后降级为主动发送', async () => {
+  it('前八步既不回复也不主动发送，第九步只发一条结算消息', async () => {
     const config = { ...defaultConfig, chips_enabled: false }
-    const game = await startTestScratchcard(config)
-    const result = await runButton(
-      plugin,
-      'sc_cell_0',
-      scratchPayload(game.game_id, game.version, 0),
-      {
-        session: { ...session(), maxPassiveReplies: 0 },
-        ctx: options(config),
-      },
-    )
-    expect(result.session.replies).toHaveLength(0)
-    expect(result.session.sent).toHaveLength(1)
-    expect(textOf(result.session.sent[0]?.message)).toContain('进度：1/9')
+    await startTestScratchcard(config)
+    let completedReplies = 0
+    let completedSent = 0
+
+    for (let index = 0; index < 9; index += 1) {
+      const current = await latestGame(harness.db, 'G1', 'scratchcard')
+      if (!current || current.game_type !== 'scratchcard') throw new Error('缺少刮刮卡')
+      const result = await runButton(
+        plugin,
+        `sc_cell_${index}`,
+        currentScratchPayload(current.game_id, index),
+        { session: session(), ctx: options(config) },
+      )
+      if (index < 8) {
+        expect(result.code).toBeUndefined()
+        expect(result.session.replies).toHaveLength(0)
+        expect(result.session.sent).toHaveLength(0)
+      } else {
+        completedReplies = result.session.replies.length
+        completedSent = result.session.sent.length
+        expect(textOf(result.session.replies[0])).toContain('刮刮卡 · 已完成')
+        expect(textOf(result.session.replies[0])).toContain('进度：9/9')
+      }
+    }
+
+    expect(completedReplies + completedSent).toBe(1)
+    expect(await latestGame(harness.db, 'G1', 'scratchcard')).toMatchObject({
+      status: 'finished',
+      result: 'complete',
+    })
   })
 
-  it('九格刮完后结束，旧按钮只展示结果且不会再次结算', async () => {
+  it('兼容旧四段载荷，九格结束后终局旧按钮静默且不再次结算', async () => {
     const config = { ...defaultConfig, chips_enabled: false }
     await startTestScratchcard(config)
     let lastPayload = ''
@@ -443,12 +487,21 @@ describe('minigames commands and buttons', () => {
     for (let index = 0; index < 9; index += 1) {
       const current = await latestGame(harness.db, 'G1', 'scratchcard')
       if (!current || current.game_type !== 'scratchcard') throw new Error('缺少刮刮卡')
-      lastPayload = scratchPayload(current.game_id, current.version, index)
+      lastPayload = index === 0
+        ? scratchPayload(current.game_id, current.version, index)
+        : currentScratchPayload(current.game_id, index)
       const result = await runButton(plugin, `sc_cell_${index}`, lastPayload, {
         session: session(),
         ctx: options(config),
       })
-      expect(result.session.replies).toHaveLength(1)
+      if (index < 8) {
+        expect(result.session.replies).toHaveLength(0)
+        expect(result.session.sent).toHaveLength(0)
+      } else {
+        expect(result.session.replies).toHaveLength(1)
+        expect(result.session.sent).toHaveLength(0)
+        expect(textOf(result.session.replies[0])).toContain('刮刮卡 · 已完成')
+      }
     }
 
     const finished = await latestGame(harness.db, 'G1', 'scratchcard')
@@ -459,15 +512,12 @@ describe('minigames commands and buttons', () => {
       session: session(),
       ctx: options(config),
     })
-    const message = repeated.session.replies[0]
-    if (!message) throw new Error('缺少刮刮卡结束消息')
-    expect(textOf(message)).toContain('这局已经结束，旧按钮不会再次结算')
-    expect(textOf(message)).toContain('刮刮卡 · 已完成')
-    if (typeof message === 'string') throw new Error('结束状态应返回消息对象')
-    expect(message.keyboard).toBeUndefined()
+    expect(repeated.code).toBe(3)
+    expect(repeated.session.replies).toHaveLength(0)
+    expect(repeated.session.sent).toHaveLength(0)
   })
 
-  it('刮刮卡超时后自动刮完并提示旧操作未生效', async () => {
+  it('刮刮卡超时后自动刮完，旧操作静默返回终局 ACK', async () => {
     const config = { ...defaultConfig, chips_enabled: false }
     const game = await startTestScratchcard(
       config,
@@ -479,16 +529,16 @@ describe('minigames commands and buttons', () => {
       scratchPayload(game.game_id, game.version, 0),
       { session: session(), ctx: options(config) },
     )
-    expect(textOf(result.session.replies[0])).toContain('已经超时')
-    expect(textOf(result.session.replies[0])).toContain('自动刮完')
-    expect(textOf(result.session.replies[0])).not.toContain('？')
+    expect(result.code).toBe(3)
+    expect(result.session.replies).toHaveLength(0)
+    expect(result.session.sent).toHaveLength(0)
 
     const current = await latestGame(harness.db, 'G1', 'scratchcard')
     expect(current?.status).toBe('finished')
     expect(current?.result).toBe('timeout')
   })
 
-  it('刮刮卡旧版本按钮撞上超时时立即自动刮完', async () => {
+  it('刮刮卡旧版本按钮撞上超时时立即自动刮完且静默', async () => {
     const config = { ...defaultConfig, chips_enabled: false }
     const game = await startTestScratchcard(config)
     await harness.db.run(
@@ -503,12 +553,9 @@ describe('minigames commands and buttons', () => {
       scratchPayload(game.game_id, 1, 0),
       { session: session(), ctx: options(config) },
     )
-    const message = result.session.replies[0]
-    if (!message) throw new Error('缺少刮刮卡超时消息')
-    expect(textOf(message)).toContain('已经超时')
-    expect(textOf(message)).toContain('自动刮完')
-    if (typeof message === 'string') throw new Error('超时结果应为消息对象')
-    expect(message.keyboard).toBeUndefined()
+    expect(result.code).toBe(3)
+    expect(result.session.replies).toHaveLength(0)
+    expect(result.session.sent).toHaveLength(0)
     expect(await latestGame(harness.db, 'G1', 'scratchcard')).toMatchObject({
       status: 'finished', result: 'timeout', version: 3,
     })
