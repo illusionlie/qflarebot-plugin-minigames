@@ -1,6 +1,7 @@
 import type { DBStatement, PluginDB } from '@qqbot/sdk'
 import type { BlackjackOutcome } from './blackjack.js'
 import type { Config } from './config.js'
+import type { ScratchOutcome } from './scratchcard.js'
 
 const LEDGER_CONFLICT = 'ON CONFLICT(group_id,user_id,ref_id) DO NOTHING'
 
@@ -95,14 +96,19 @@ export async function checkIn(
 }
 
 /** 开局扣注语句：只读取刚刚插入、尚未收费的 version 1 牌局。 */
-export function betDebitStatement(gameId: string, now: number): DBStatement {
+export function betDebitStatement(
+  gameId: string,
+  now: number,
+  gameType: 'blackjack' | 'scratchcard' = 'blackjack',
+  reason: string = `${gameType}:bet`,
+): DBStatement {
   return {
     sql: `
       INSERT INTO {chip_ledger} (group_id, user_id, ref_id, delta, reason, created_at)
-      SELECT group_id, user_id, ?, -bet, 'blackjack:bet', ?
+      SELECT group_id, user_id, ?, -bet, ?, ?
       FROM {games}
       WHERE game_id = ?
-        AND game_type = 'blackjack'
+        AND game_type = ?
         AND version = 1
         AND status = 'playing'
         AND result IS NULL
@@ -110,7 +116,7 @@ export function betDebitStatement(gameId: string, now: number): DBStatement {
         AND extra_charged = 0
       ${LEDGER_CONFLICT}
     `,
-    params: [`bet:${gameId}`, now, gameId],
+    params: [`bet:${gameId}`, reason, now, gameId, gameType],
   }
 }
 
@@ -199,6 +205,78 @@ export function payoutStatement(
       expectedPayout,
       `bet:${gameId}`,
       `double:${gameId}:${newVersion}`,
+    ],
+  }
+}
+
+/** 单格或超时合并奖金；必须匹配最终版本、结果、累计返还和实际扣注流水。 */
+export function scratchPrizeStatement(
+  gameId: string,
+  newVersion: number,
+  expectedResult: ScratchOutcome | null,
+  expectedPayout: number,
+  now: number,
+  expectedPreviousPayout = 0,
+  cell?: { index: number; prize: number },
+): DBStatement {
+  if (!Number.isSafeInteger(expectedPayout) || expectedPayout < 0) {
+    throw new Error('刮刮卡奖金必须是非负安全整数')
+  }
+  if (!Number.isSafeInteger(expectedPreviousPayout) || expectedPreviousPayout < 0) {
+    throw new Error('刮刮卡已有奖金必须是非负安全整数')
+  }
+  if (!Number.isSafeInteger(expectedPayout + expectedPreviousPayout)) {
+    throw new Error('刮刮卡累计奖金必须是安全整数')
+  }
+  if (cell && (!Number.isInteger(cell.index) || cell.index < 0 || !Number.isSafeInteger(cell.prize) || cell.prize < 0)) {
+    throw new Error('刮刮卡格子奖金必须是非负安全整数')
+  }
+
+  return {
+    sql: `
+      INSERT INTO {chip_ledger} (group_id, user_id, ref_id, delta, reason, created_at)
+      SELECT group_id, user_id, ?, ?, 'scratchcard:payout', ?
+      FROM {games}
+      WHERE game_id = ?
+        AND game_type = 'scratchcard'
+        AND version = ?
+        AND status = CASE WHEN ? IS NULL THEN 'playing' ELSE 'finished' END
+        AND result IS ?
+        AND payout = ?
+        AND chips_enabled = 1
+        AND bet > 0
+        AND ? > 0
+        AND EXISTS (
+          SELECT 1 FROM {chip_ledger}
+          WHERE group_id = {games}.group_id
+            AND user_id = {games}.user_id
+            AND ref_id = ?
+            AND delta = -{games}.bet
+        )
+        AND (
+          ? = 0
+          OR (
+            json_extract(state_json, ?) = 1
+            AND json_extract(state_json, ?) = ?
+          )
+        )
+      ${LEDGER_CONFLICT}
+    `,
+    params: [
+      `scratch:payout:${gameId}:${newVersion}`,
+      expectedPayout,
+      now,
+      gameId,
+      newVersion,
+      expectedResult,
+      expectedResult,
+      expectedPayout + expectedPreviousPayout,
+      expectedPayout,
+      `bet:${gameId}`,
+      cell ? 1 : 0,
+      cell ? `$.cells[${cell.index}].revealed` : null,
+      cell ? `$.cells[${cell.index}].prize` : null,
+      cell?.prize ?? null,
     ],
   }
 }

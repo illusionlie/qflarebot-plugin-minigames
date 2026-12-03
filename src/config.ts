@@ -7,6 +7,8 @@ export interface Config {
   blackjack_max_bet: number;
   blackjack_timeout_seconds: number;
   blackjack_cooldown_seconds: number;
+  scratchcard_cost: number;
+  scratchcard_timeout_seconds: number;
 }
 
 function integerProperty(
@@ -70,10 +72,24 @@ const numericProperties = {
     86_400,
   ),
   blackjack_cooldown_seconds: integerProperty(
-    "21 点局间冷却（秒）",
-    "每局结束后到下一局开始前的冷却秒数，按全群共享。",
+    "全群局间冷却（秒）",
+    "21 点与刮刮卡共用的局间冷却秒数，按每局开局时的快照计算。",
     10,
     0,
+    86_400,
+  ),
+  scratchcard_cost: integerProperty(
+    "刮刮卡成本",
+    "每张刮刮卡消耗的筹码数，关闭筹码系统时免费。",
+    10,
+    1,
+    1_000_000_000,
+  ),
+  scratchcard_timeout_seconds: integerProperty(
+    "刮刮卡操作超时（秒）",
+    "每次刮开后重新计算的无操作等待时间。",
+    300,
+    30,
     86_400,
   ),
 } as const;
@@ -100,6 +116,8 @@ export const defaultConfig: Config = {
   blackjack_max_bet: configSchema.properties.blackjack_max_bet.default,
   blackjack_timeout_seconds: configSchema.properties.blackjack_timeout_seconds.default,
   blackjack_cooldown_seconds: configSchema.properties.blackjack_cooldown_seconds.default,
+  scratchcard_cost: configSchema.properties.scratchcard_cost.default,
+  scratchcard_timeout_seconds: configSchema.properties.scratchcard_timeout_seconds.default,
 };
 
 type NumericConfigKey = keyof typeof numericProperties;

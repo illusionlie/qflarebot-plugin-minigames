@@ -27,6 +27,21 @@
       "description": "查看本群当前或最近一桌 21 点"
     },
     {
+      "name": "刮刮卡",
+      "aliases": [
+        "scratchcard"
+      ],
+      "usage": "/刮刮卡",
+      "description": "开一张 3×3 刮刮卡"
+    },
+    {
+      "name": "刮刮卡 状态",
+      "aliases": [
+        "scratchcard status"
+      ],
+      "description": "查看本群当前或最近一张刮刮卡"
+    },
+    {
       "name": "签到",
       "aliases": [
         "每日签到",
@@ -48,7 +63,7 @@
         "小游戏菜单",
         "minigames"
       ],
-      "description": "查看命令、筹码与 21 点规则"
+      "description": "查看命令、筹码与游戏规则"
     }
   ],
   "regex": [],
@@ -65,11 +80,51 @@
     {
       "id": "bj_double",
       "dataPattern": "^bj:"
+    },
+    {
+      "id": "sc_cell_0",
+      "dataPattern": "^sc:"
+    },
+    {
+      "id": "sc_cell_1",
+      "dataPattern": "^sc:"
+    },
+    {
+      "id": "sc_cell_2",
+      "dataPattern": "^sc:"
+    },
+    {
+      "id": "sc_cell_3",
+      "dataPattern": "^sc:"
+    },
+    {
+      "id": "sc_cell_4",
+      "dataPattern": "^sc:"
+    },
+    {
+      "id": "sc_cell_5",
+      "dataPattern": "^sc:"
+    },
+    {
+      "id": "sc_cell_6",
+      "dataPattern": "^sc:"
+    },
+    {
+      "id": "sc_cell_7",
+      "dataPattern": "^sc:"
+    },
+    {
+      "id": "sc_cell_8",
+      "dataPattern": "^sc:"
     }
   ],
   "cron": [
     {
       "name": "expire_blackjack",
+      "cron": "* * * * *"
+    },
+    {
+      "name": "expire_scratchcard",
       "cron": "* * * * *"
     }
   ],
@@ -78,7 +133,7 @@
   "services": [],
   "durableObjects": [],
   "displayName": "文字小游戏",
-  "description": "群聊文字 21 点与筹码系统：签到、下注、要牌、停牌、加倍，支持后续小游戏扩展",
+  "description": "群聊文字小游戏：21 点、3×3 刮刮卡与筹码系统，支持签到、下注和按钮操作",
   "configSchema": {
     "type": "object",
     "properties": {
@@ -138,10 +193,26 @@
       },
       "blackjack_cooldown_seconds": {
         "type": "integer",
-        "title": "21 点局间冷却（秒）",
-        "description": "每局结束后到下一局开始前的冷却秒数，按全群共享。",
+        "title": "全群局间冷却（秒）",
+        "description": "21 点与刮刮卡共用的局间冷却秒数，按每局开局时的快照计算。",
         "default": 10,
         "minimum": 0,
+        "maximum": 86400
+      },
+      "scratchcard_cost": {
+        "type": "integer",
+        "title": "刮刮卡成本",
+        "description": "每张刮刮卡消耗的筹码数，关闭筹码系统时免费。",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 1000000000
+      },
+      "scratchcard_timeout_seconds": {
+        "type": "integer",
+        "title": "刮刮卡操作超时（秒）",
+        "description": "每次刮开后重新计算的无操作等待时间。",
+        "default": 300,
+        "minimum": 30,
         "maximum": 86400
       }
     }
@@ -154,6 +225,8 @@
     "blackjack_default_bet": 100,
     "blackjack_max_bet": 1000,
     "blackjack_timeout_seconds": 300,
-    "blackjack_cooldown_seconds": 10
+    "blackjack_cooldown_seconds": 10,
+    "scratchcard_cost": 10,
+    "scratchcard_timeout_seconds": 300
   }
 }

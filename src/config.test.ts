@@ -16,6 +16,8 @@ describe("minigames config", () => {
       blackjack_max_bet: 1_000,
       blackjack_timeout_seconds: 300,
       blackjack_cooldown_seconds: 10,
+      scratchcard_cost: 10,
+      scratchcard_timeout_seconds: 300,
     });
 
     expect(
@@ -43,6 +45,8 @@ describe("minigames config", () => {
         blackjack_max_bet: 1,
         blackjack_timeout_seconds: 30,
         blackjack_cooldown_seconds: 0,
+        scratchcard_cost: 1,
+        scratchcard_timeout_seconds: 30,
       }),
     ).toBeNull();
 
@@ -56,6 +60,8 @@ describe("minigames config", () => {
         blackjack_max_bet: 1_000_000_000,
         blackjack_timeout_seconds: 86_400,
         blackjack_cooldown_seconds: 86_400,
+        scratchcard_cost: 1_000_000_000,
+        scratchcard_timeout_seconds: 86_400,
       }),
     ).toBeNull();
   });
@@ -72,6 +78,10 @@ describe("minigames config", () => {
     ["blackjack_timeout_seconds", 86_401],
     ["blackjack_cooldown_seconds", -1],
     ["blackjack_cooldown_seconds", 86_401],
+    ["scratchcard_cost", 0],
+    ["scratchcard_cost", 1_000_000_001],
+    ["scratchcard_timeout_seconds", 29],
+    ["scratchcard_timeout_seconds", 86_401],
   ])("拒绝越界值 %s=%s", (key, value) => {
     expect(configProblem(configWith({ [key]: value }))).toContain("必须在");
   });

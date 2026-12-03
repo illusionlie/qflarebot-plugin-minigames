@@ -13,7 +13,7 @@ import {
   initSchema,
   latestGame,
   startBlackjack,
-  type Game,
+  type BlackjackGame,
 } from '../src/store.js'
 import { createSqliteDb, type SqliteTestDB } from './sqlite.js'
 
@@ -56,7 +56,7 @@ async function startOk(
   now: number,
   bet?: number,
   random?: () => number,
-): Promise<{ game: Game; balance: number }> {
+): Promise<{ game: BlackjackGame; balance: number }> {
   const result = await startBlackjack(
     db,
     cfg,
@@ -72,10 +72,10 @@ async function startOk(
 async function actOk(
   db: SqliteTestDB['db'],
   cfg: Config,
-  game: Game,
+  game: BlackjackGame,
   action: 'hit' | 'stand' | 'double',
   now: number,
-): Promise<Game> {
+): Promise<BlackjackGame> {
   const result = await applyBlackjackAction(db, cfg, {
     groupId: game.group_id,
     userId: game.user_id,
@@ -95,9 +95,9 @@ async function replaceState(db: SqliteTestDB['db'], gameId: string, state: Black
 async function finishGame(
   db: SqliteTestDB['db'],
   cfg: Config,
-  game: Game,
+  game: BlackjackGame,
   now: number,
-): Promise<Game> {
+): Promise<BlackjackGame> {
   await replaceState(db, game.game_id, {
     deck: [],
     player: ['10S', '9H'],
@@ -140,6 +140,17 @@ describe('21 点持久化与资金安全', () => {
     expect(result.game.version).toBe(1)
     expect(result.game.status).toBe('playing')
     expect(await ledgerDeltas(db, 'group-a', 'user-a')).toEqual([-100])
+    expect(await db.all(
+      `SELECT group_id, user_id, ref_id, delta, reason FROM {chip_ledger}
+       WHERE group_id = ? AND user_id = ? AND reason <> 'test'`,
+      'group-a', 'user-a',
+    )).toEqual([{
+      group_id: 'group-a',
+      user_id: 'user-a',
+      ref_id: `bet:${result.game.game_id}`,
+      delta: -100,
+      reason: 'blackjack:bet',
+    }])
   })
 
   it('开局扣注冲突时删除未扣注的牌局', async () => {

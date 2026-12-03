@@ -9,18 +9,24 @@ import type { BlackjackAction } from './blackjack.js'
 import { configProblem, type Config } from './config.js'
 import {
   applyBlackjackAction,
-  expireGroup,
   getActiveGame,
   getBlackjackStats,
   getGame,
   latestGame,
   startBlackjack,
+  type Game,
   type StartResult,
 } from './store.js'
+import { expireActiveGame } from './game-lifecycle.js'
+import {
+  revealScratchcard,
+  startScratchcard,
+} from './scratchcard-store.js'
 import { checkIn, getBalance, getLastCheckin } from './chips.js'
-import { renderBlackjack, renderHelp } from './render.js'
+import { renderBlackjack, renderHelp, renderScratchcard, type RenderOptions } from './render.js'
 
 const GROUP_ONLY = '这个游戏只能在群里使用。'
+const GAME_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const ACTION_BY_ID: Record<string, BlackjackAction> = {
   bj_hit: 'hit',
   bj_stand: 'stand',
@@ -70,7 +76,7 @@ function startProblem(
 ): string {
   switch (reason) {
     case 'busy':
-      return '本群已经有一桌 21 点正在进行，请先等它结束，或用 /21点 状态 查看。'
+      return '本群已经有一局游戏正在进行，请先等它结束，或用 /21点 状态、/刮刮卡 状态 查看。'
     case 'cooldown':
       return `本群局间冷却中，请等待 ${formatWait(retryAfterMs ?? 0)} 后再开下一局。`
     case 'insufficient':
@@ -78,10 +84,34 @@ function startProblem(
     case 'invalid_bet':
       return '下注金额必须是正整数。'
     case 'config':
-      return '插件配置有误，请让管理员检查筹码与下注设置。'
+      return '插件配置有误，请让管理员检查筹码与游戏设置。'
     default:
-      return '刚才有人同时操作了牌局，请再试一次。'
+      return '刚才有人同时操作了游戏，请再试一次。'
   }
+}
+
+function renderActiveGame(game: Game, options: RenderOptions): OutgoingMessage {
+  return game.game_type === 'scratchcard'
+    ? renderScratchcard(game, options)
+    : renderBlackjack(game, options)
+}
+
+async function renderBusyGame(
+  input: GroupInput,
+  game: Game,
+  now: number,
+  balance?: number,
+): Promise<OutgoingMessage> {
+  const { session, ctx } = input
+  const latestBalance = balance ?? await getBalance(ctx.db, session.targetId, session.userId)
+  const isOwner = game.user_id === session.userId
+  return renderActiveGame(game, {
+    now,
+    balance: latestBalance,
+    interactive: isOwner,
+    chipsCurrentlyEnabled: ctx.config.chips_enabled,
+    note: isOwner ? '你已有一局正在进行。' : '本群已有游戏正在进行，仅开局者可以操作。',
+  })
 }
 
 export function startCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
@@ -91,18 +121,9 @@ export function startCommand(input: CommandInput<Config>): Promise<OutgoingMessa
 
     const now = Date.now()
     const groupId = session.targetId
-    await expireGroup(ctx.db, groupId, now)
+    await expireActiveGame(ctx.db, groupId, now)
     const active = await getActiveGame(ctx.db, groupId)
-    if (active) {
-      const balance = await getBalance(ctx.db, groupId, session.userId)
-      return renderBlackjack(active, {
-        now,
-        balance,
-        interactive: active.user_id === session.userId,
-        chipsCurrentlyEnabled: ctx.config.chips_enabled,
-        note: active.user_id === session.userId ? '你已有一局正在进行。' : '本群牌局正在进行，仅开局者可以操作。',
-      })
-    }
+    if (active) return renderBusyGame(input, active, now)
 
     let bet: number | undefined
     if (ctx.config.chips_enabled) {
@@ -118,6 +139,9 @@ export function startCommand(input: CommandInput<Config>): Promise<OutgoingMessa
       now,
     )
     if (!result.ok) {
+      if (result.reason === 'busy' && result.game) {
+        return renderBusyGame(input, result.game, now, result.balance)
+      }
       return startProblem(
         result.reason,
         'balance' in result ? result.balance : undefined,
@@ -134,22 +158,81 @@ export function startCommand(input: CommandInput<Config>): Promise<OutgoingMessa
   })
 }
 
+export function scratchcardCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const problem = configProblem(ctx.config)
+    if (problem) return `⚙️ ${problem}`
+    if (input.argText.trim()) return '用法：/刮刮卡，不带参数。'
+
+    const now = Date.now()
+    const groupId = session.targetId
+    await expireActiveGame(ctx.db, groupId, now)
+    const active = await getActiveGame(ctx.db, groupId)
+    if (active) return renderBusyGame(input, active, now)
+
+    const result = await startScratchcard(
+      ctx.db,
+      ctx.config,
+      { groupId, userId: session.userId, userName: session.userName },
+      now,
+    )
+    if (!result.ok) {
+      if (result.reason === 'busy' && result.game) {
+        return renderBusyGame(input, result.game, now, result.balance)
+      }
+      return startProblem(
+        result.reason,
+        'balance' in result ? result.balance : undefined,
+        'retryAfterMs' in result ? result.retryAfterMs : undefined,
+      )
+    }
+
+    return renderScratchcard(result.game, {
+      now,
+      balance: result.balance,
+      interactive: result.game.status === 'playing',
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+    })
+  })
+}
+
 export function statusCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
   return inGroup(input, async ({ session, ctx }) => {
     const now = Date.now()
     const groupId = session.targetId
-    await expireGroup(ctx.db, groupId, now)
-    const game = (await getActiveGame(ctx.db, groupId)) ?? (await latestGame(ctx.db, groupId))
+    await expireActiveGame(ctx.db, groupId, now)
+    const game = (await getActiveGame(ctx.db, groupId, 'blackjack')) ?? (await latestGame(ctx.db, groupId, 'blackjack'))
     if (!game) return '本群还没有 21 点记录。发 /21点 开一桌吧。'
 
     const balance = await getBalance(ctx.db, groupId, session.userId)
     const isOwner = game.user_id === session.userId
-    return renderBlackjack(game, {
+    return renderActiveGame(game, {
       now,
       balance,
       interactive: game.status === 'playing' && isOwner,
       chipsCurrentlyEnabled: ctx.config.chips_enabled,
-      note: game.status === 'playing' && !isOwner ? '仅开局者可以操作这桌牌局。' : undefined,
+      note: game.status === 'playing' && !isOwner ? '仅开局者可以操作这局游戏。' : undefined,
+    })
+  })
+}
+
+export function scratchcardStatusCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const now = Date.now()
+    const groupId = session.targetId
+    await expireActiveGame(ctx.db, groupId, now)
+    const game = await latestGame(ctx.db, groupId, 'scratchcard')
+    if (!game) return '本群还没有刮刮卡记录。发 /刮刮卡 开一张吧。'
+    if (game.game_type !== 'scratchcard') return '本群还没有刮刮卡记录。发 /刮刮卡 开一张吧。'
+
+    const balance = await getBalance(ctx.db, groupId, session.userId)
+    const isOwner = game.user_id === session.userId
+    return renderScratchcard(game, {
+      now,
+      balance,
+      interactive: game.status === 'playing' && isOwner,
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      note: game.status === 'playing' && !isOwner ? '仅开局者可以操作这张刮刮卡。' : undefined,
     })
   })
 }
@@ -227,11 +310,35 @@ function parseButtonPayload(buttonId: string, data: string): ButtonPayload | und
   const parts = data.split(':')
   if (parts.length !== 4 || parts[0] !== 'bj') return undefined
   const [, gameId, versionText, dataAction] = parts
-  if (!gameId || !/^[0-9a-f-]{36}$/i.test(gameId)) return undefined
+  if (!gameId || !GAME_ID_PATTERN.test(gameId)) return undefined
   if (!versionText || !/^[1-9]\d*$/.test(versionText)) return undefined
   const version = Number(versionText)
   if (!Number.isSafeInteger(version) || dataAction !== action) return undefined
   return { gameId, version, action }
+}
+
+interface ScratchcardButtonPayload {
+  gameId: string
+  version: number
+  cellIndex: number
+}
+
+function parseScratchcardButtonPayload(
+  buttonId: string,
+  data: string,
+): ScratchcardButtonPayload | undefined {
+  const match = /^sc_cell_([0-8])$/.exec(buttonId)
+  if (!match || data.length > 64) return undefined
+  const parts = data.split(':')
+  if (parts.length !== 4 || parts[0] !== 'sc') return undefined
+  const [, gameId, versionText, indexText] = parts
+  if (!gameId || !GAME_ID_PATTERN.test(gameId)) return undefined
+  if (!versionText || !/^[1-9]\d*$/.test(versionText)) return undefined
+  if (!indexText || !/^[0-8]$/.test(indexText)) return undefined
+  const version = Number(versionText)
+  const cellIndex = Number(indexText)
+  if (!Number.isSafeInteger(version) || cellIndex !== Number(match[1])) return undefined
+  return { gameId, version, cellIndex }
 }
 
 async function sendButtonMessage(
@@ -261,17 +368,17 @@ export async function blackjackButton(input: ButtonInput<Config>): Promise<Outgo
     const { session, ctx } = input
     const now = Date.now()
     const game = await getGame(ctx.db, payload.gameId)
-    if (!game) return 1
+    if (!game || game.game_type !== 'blackjack') return 1
     if (game.group_id !== session.targetId || game.user_id !== session.userId) return 4
 
     const balance = await getBalance(ctx.db, session.targetId, session.userId)
-    if (game.version !== payload.version || game.status === 'finished') {
+    if (game.status === 'finished') {
       await sendButtonMessage(input, renderBlackjack(game, {
         now,
         balance,
-        interactive: game.status === 'playing',
+        interactive: false,
         chipsCurrentlyEnabled: ctx.config.chips_enabled,
-        note: game.status === 'finished' ? '这局已经结束，旧按钮不会再次结算。' : '操作太快，已按最新牌面处理。',
+        note: '这局已经结束，旧按钮不会再次结算。',
       }))
       return undefined
     }
@@ -286,6 +393,7 @@ export async function blackjackButton(input: ButtonInput<Config>): Promise<Outgo
 
     if (!result.ok) {
       if (result.game) {
+        if (result.game.game_type !== 'blackjack') return 1
         const note = result.reason === 'expired'
           ? '这局已经超时判负。'
           : result.reason === 'insufficient'
@@ -321,6 +429,74 @@ export async function blackjackButton(input: ButtonInput<Config>): Promise<Outgo
   } catch (error) {
     ctxLoggerError(input.ctx, error)
     await sendButtonMessage(input, '处理牌局操作时出错，请用 /21点 状态 确认当前状态。')
+    return undefined
+  }
+}
+
+export async function scratchcardButton(input: ButtonInput<Config>): Promise<OutgoingMessage | number | undefined> {
+  if (input.session.scene !== 'group') return 4
+  const payload = parseScratchcardButtonPayload(input.buttonId, input.buttonData)
+  if (!payload) return 1
+
+  try {
+    const { session, ctx } = input
+    const now = Date.now()
+    const game = await getGame(ctx.db, payload.gameId)
+    if (!game || game.game_type !== 'scratchcard') return 1
+    if (game.group_id !== session.targetId || game.user_id !== session.userId) return 4
+
+    const balance = await getBalance(ctx.db, session.targetId, session.userId)
+    if (game.status === 'finished') {
+      await sendButtonMessage(input, renderScratchcard(game, {
+        now,
+        balance,
+        interactive: false,
+        chipsCurrentlyEnabled: ctx.config.chips_enabled,
+        note: '这局已经结束，旧按钮不会再次结算。',
+      }))
+      return undefined
+    }
+
+    const result = await revealScratchcard(ctx.db, {
+      groupId: session.targetId,
+      userId: session.userId,
+      gameId: payload.gameId,
+      expectedVersion: payload.version,
+      cellIndex: payload.cellIndex,
+    }, now)
+
+    if (!result.ok) {
+      if (result.game) {
+        const note = result.reason === 'expired'
+          ? '这局已经超时，未刮的格子已自动刮完。'
+          : result.reason === 'already_revealed'
+            ? '这格已经刮过了，不会重复结算。'
+            : result.reason === 'forbidden'
+              ? '只有开局者可以操作这张刮刮卡。'
+              : '刮刮卡状态刚刚发生变化，请再看一眼最新结果。'
+        await sendButtonMessage(input, renderScratchcard(result.game, {
+          now,
+          balance: result.balance ?? balance,
+          interactive: result.game.status === 'playing',
+          chipsCurrentlyEnabled: ctx.config.chips_enabled,
+          note,
+        }))
+        return undefined
+      }
+      return result.reason === 'forbidden' ? 4 : 1
+    }
+
+    await sendButtonMessage(input, renderScratchcard(result.game, {
+      now,
+      balance: result.balance,
+      interactive: result.game.status === 'playing',
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      note: result.stale ? '操作太快，已按最新状态展示。' : undefined,
+    }))
+    return undefined
+  } catch (error) {
+    ctxLoggerError(input.ctx, error)
+    await sendButtonMessage(input, '处理刮刮卡操作时出错，请用 /刮刮卡 状态 确认当前状态。')
     return undefined
   }
 }

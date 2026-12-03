@@ -4,17 +4,21 @@ import {
   blackjackButton,
   checkinCommand,
   helpCommand,
+  scratchcardButton,
+  scratchcardCommand,
+  scratchcardStatusCommand,
   startCommand,
   statusCommand,
   walletCommand,
 } from './commands.js'
 import { expireAllBlackjack, initSchema } from './store.js'
+import { expireAllScratchcards } from './scratchcard-store.js'
 
 export default definePlugin<Config>({
   name: 'minigames',
   apiVersion: 2,
   displayName: '文字小游戏',
-  description: '群聊文字 21 点与筹码系统：签到、下注、要牌、停牌、加倍，支持后续小游戏扩展',
+  description: '群聊文字小游戏：21 点、3×3 刮刮卡与筹码系统，支持签到、下注和按钮操作',
   permissions: ['db', 'proactive'],
   configSchema,
   defaultConfig,
@@ -37,6 +41,17 @@ export default definePlugin<Config>({
       description: '查看本群当前或最近一桌 21 点',
       handler: statusCommand,
     },
+    刮刮卡: {
+      aliases: ['scratchcard'],
+      usage: '/刮刮卡',
+      description: '开一张 3×3 刮刮卡',
+      handler: scratchcardCommand,
+    },
+    '刮刮卡 状态': {
+      aliases: ['scratchcard status'],
+      description: '查看本群当前或最近一张刮刮卡',
+      handler: scratchcardStatusCommand,
+    },
     签到: {
       aliases: ['每日签到', 'checkin'],
       description: '领取签到筹码',
@@ -49,7 +64,7 @@ export default definePlugin<Config>({
     },
     小游戏帮助: {
       aliases: ['小游戏菜单', 'minigames'],
-      description: '查看命令、筹码与 21 点规则',
+      description: '查看命令、筹码与游戏规则',
       handler: helpCommand,
     },
   },
@@ -58,6 +73,15 @@ export default definePlugin<Config>({
     bj_hit: { dataPattern: '^bj:', handler: blackjackButton },
     bj_stand: { dataPattern: '^bj:', handler: blackjackButton },
     bj_double: { dataPattern: '^bj:', handler: blackjackButton },
+    sc_cell_0: { dataPattern: '^sc:', handler: scratchcardButton },
+    sc_cell_1: { dataPattern: '^sc:', handler: scratchcardButton },
+    sc_cell_2: { dataPattern: '^sc:', handler: scratchcardButton },
+    sc_cell_3: { dataPattern: '^sc:', handler: scratchcardButton },
+    sc_cell_4: { dataPattern: '^sc:', handler: scratchcardButton },
+    sc_cell_5: { dataPattern: '^sc:', handler: scratchcardButton },
+    sc_cell_6: { dataPattern: '^sc:', handler: scratchcardButton },
+    sc_cell_7: { dataPattern: '^sc:', handler: scratchcardButton },
+    sc_cell_8: { dataPattern: '^sc:', handler: scratchcardButton },
   },
 
   cron: {
@@ -66,6 +90,13 @@ export default definePlugin<Config>({
       async handler({ ctx }) {
         const expired = await expireAllBlackjack(ctx.db, Date.now())
         if (expired > 0) ctx.logger.info('21 点超时结算', { expired })
+      },
+    },
+    expire_scratchcard: {
+      cron: '* * * * *',
+      async handler({ ctx }) {
+        const expired = await expireAllScratchcards(ctx.db, Date.now())
+        if (expired > 0) ctx.logger.info('刮刮卡超时结算', { expired })
       },
     },
   },

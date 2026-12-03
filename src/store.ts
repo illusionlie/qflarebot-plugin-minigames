@@ -11,6 +11,8 @@ import {
 } from './blackjack.js'
 import type { RandomSource } from './cards.js'
 import { configProblem, type Config } from './config.js'
+import { cooldownRemaining, gameStartGuard } from './game-guard.js'
+import type { ScratchOutcome, ScratchState } from './scratchcard.js'
 import {
   betDebitStatement,
   doubleDebitStatement,
@@ -32,7 +34,7 @@ export interface GameRow {
   extra_charged: number
   timeout_seconds: number
   cooldown_seconds: number
-  result: BlackjackOutcome | null
+  result: string | null
   payout: number
   created_at: number
   updated_at: number
@@ -40,14 +42,28 @@ export interface GameRow {
   finished_at: number | null
 }
 
-export type Game = Omit<GameRow, 'chips_enabled' | 'extra_charged' | 'state_json'> & {
+type GameColumns = Omit<GameRow, 'chips_enabled' | 'extra_charged' | 'state_json' | 'result'>
+
+export type BlackjackGame = Omit<GameColumns, 'result'> & {
+  game_type: 'blackjack'
   chips_enabled: boolean
   extra_charged: boolean
   state: BlackjackState
+  result: BlackjackOutcome | null
 }
 
-export type StartResult =
-  | { ok: true; game: Game; balance: number }
+export type ScratchGame = Omit<GameColumns, 'result'> & {
+  game_type: 'scratchcard'
+  chips_enabled: boolean
+  extra_charged: boolean
+  state: ScratchState
+  result: ScratchOutcome | null
+}
+
+export type Game = BlackjackGame | ScratchGame
+
+export type StartResult<T extends Game = Game> =
+  | { ok: true; game: T; balance: number }
   | { ok: false; reason: 'cooldown'; retryAfterMs: number }
   | {
       ok: false
@@ -56,8 +72,8 @@ export type StartResult =
       balance?: number
     }
 
-export type ActionResult =
-  | { ok: true; game: Game; stale?: boolean }
+export type ActionResult<T extends Game = BlackjackGame> =
+  | { ok: true; game: T; stale?: boolean }
   | {
       ok: false
       reason:
@@ -71,25 +87,48 @@ export type ActionResult =
       balance?: number
     }
 
-const GAME_COLUMNS = `
+export const GAME_COLUMNS = `
   game_id, group_id, user_id, user_name, game_type, status, version, state_json,
   bet, chips_enabled, extra_charged, timeout_seconds, cooldown_seconds, result, payout,
   created_at, updated_at, expires_at, finished_at
 `
 
-function toGame(row: GameRow): Game {
+export function toGame(row: GameRow): Game {
   const {
     state_json,
+    result,
     chips_enabled,
     extra_charged,
     ...columns
   } = row
-  return {
+  const common = {
     ...columns,
     chips_enabled: chips_enabled === 1,
     extra_charged: extra_charged === 1,
-    state: JSON.parse(state_json) as BlackjackState,
   }
+
+  switch (row.game_type) {
+    case 'blackjack':
+      return {
+        ...common,
+        game_type: 'blackjack',
+        state: JSON.parse(state_json) as BlackjackState,
+        result: result as BlackjackOutcome | null,
+      }
+    case 'scratchcard':
+      return {
+        ...common,
+        game_type: 'scratchcard',
+        state: JSON.parse(state_json) as ScratchState,
+        result: result as ScratchOutcome | null,
+      }
+    default:
+      throw new Error(`未知游戏类型: ${row.game_type}`)
+  }
+}
+
+function isBlackjackGame(game: Game): game is BlackjackGame {
+  return game.game_type === 'blackjack'
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -98,20 +137,6 @@ function isUniqueConstraintError(error: unknown): boolean {
 
 function isDuplicateColumnError(error: unknown): boolean {
   return error instanceof Error && /duplicate column name/i.test(error.message)
-}
-
-async function cooldownRemaining(db: PluginDB, groupId: string, now: number): Promise<number> {
-  const latest = await db.first<{ finished_at: number; cooldown_seconds: number }>(
-    `
-      SELECT finished_at, cooldown_seconds FROM {games}
-      WHERE group_id = ? AND status = 'finished' AND finished_at IS NOT NULL
-      ORDER BY finished_at DESC, game_id DESC
-      LIMIT 1
-    `,
-    groupId,
-  )
-  if (!latest || latest.cooldown_seconds === 0) return 0
-  return Math.max(0, latest.finished_at + latest.cooldown_seconds * 1000 - now)
 }
 
 export async function initSchema(db: PluginDB): Promise<void> {
@@ -178,7 +203,7 @@ export async function startBlackjack(
   input: { groupId: string; userId: string; userName: string; bet?: number },
   now: number,
   random?: RandomSource,
-): Promise<StartResult> {
+): Promise<StartResult<BlackjackGame>> {
   if (configProblem(cfg)) return { ok: false, reason: 'config' }
 
   const bet = cfg.chips_enabled ? input.bet ?? cfg.blackjack_default_bet : 0
@@ -212,6 +237,13 @@ export async function startBlackjack(
   const expiresAt = now + timeoutMs
   const payout = outcome && cfg.chips_enabled ? payoutForOutcome(outcome, bet) : 0
   const chipsEnabled = cfg.chips_enabled ? 1 : 0
+  const guard = gameStartGuard({
+    groupId: input.groupId,
+    userId: input.userId,
+    now,
+    chipsEnabled: cfg.chips_enabled,
+    bet,
+  })
 
   const statements: DBStatement[] = [
     {
@@ -222,31 +254,8 @@ export async function startBlackjack(
           created_at, updated_at, expires_at, finished_at
         )
         SELECT ?, ?, ?, ?, 'blackjack', 'playing', 1, ?, ?, ?, 0, ?, ?, NULL, 0, ?, ?, ?, NULL
-        WHERE NOT EXISTS (
-          SELECT 1 FROM {games} WHERE group_id = ? AND status = 'playing'
-        )
-          AND NOT EXISTS (
-            SELECT 1 FROM {games} AS latest_finished
-            WHERE latest_finished.group_id = ?
-              AND latest_finished.status = 'finished'
-              AND latest_finished.game_id = (
-                SELECT recent.game_id FROM {games} AS recent
-                WHERE recent.group_id = latest_finished.group_id
-                  AND recent.status = 'finished'
-                ORDER BY recent.finished_at DESC, recent.game_id DESC
-                LIMIT 1
-              )
-              AND latest_finished.finished_at IS NOT NULL
-              AND latest_finished.cooldown_seconds > 0
-              AND latest_finished.finished_at + latest_finished.cooldown_seconds * 1000 > ?
-          )
-          AND (
-            ? = 0
-            OR COALESCE((
-              SELECT SUM(delta) FROM {chip_ledger}
-              WHERE group_id = ? AND user_id = ?
-            ), 0) >= ?
-          )
+        WHERE 1 = 1
+          ${guard.sql}
       `,
       params: [
         gameId,
@@ -261,13 +270,7 @@ export async function startBlackjack(
         now,
         now,
         expiresAt,
-        input.groupId,
-        input.groupId,
-        now,
-        chipsEnabled,
-        input.groupId,
-        input.userId,
-        bet,
+        ...guard.params,
       ],
     },
   ]
@@ -373,22 +376,43 @@ export async function startBlackjack(
 
   const game = await getGame(db, gameId)
   if (!game) throw new Error('开局后未找到牌局')
+  if (game.game_type !== 'blackjack') throw new Error('开局后牌局类型不正确')
   return { ok: true, game, balance: await getBalance(db, input.groupId, input.userId) }
 }
 
-export async function getActiveGame(db: PluginDB, groupId: string): Promise<Game | null> {
-  const row = await db.first<GameRow>(
-    `SELECT ${GAME_COLUMNS} FROM {games} WHERE group_id = ? AND status = 'playing' LIMIT 1`,
-    groupId,
-  )
+export async function getActiveGame(
+  db: PluginDB,
+  groupId: string,
+  gameType?: string,
+): Promise<Game | null> {
+  const row = gameType
+    ? await db.first<GameRow>(
+      `SELECT ${GAME_COLUMNS} FROM {games} WHERE group_id = ? AND status = 'playing' AND game_type = ? LIMIT 1`,
+      groupId,
+      gameType,
+    )
+    : await db.first<GameRow>(
+      `SELECT ${GAME_COLUMNS} FROM {games} WHERE group_id = ? AND status = 'playing' LIMIT 1`,
+      groupId,
+    )
   return row ? toGame(row) : null
 }
 
-export async function latestGame(db: PluginDB, groupId: string): Promise<Game | null> {
-  const row = await db.first<GameRow>(
-    `SELECT ${GAME_COLUMNS} FROM {games} WHERE group_id = ? ORDER BY created_at DESC, game_id DESC LIMIT 1`,
-    groupId,
-  )
+export async function latestGame(
+  db: PluginDB,
+  groupId: string,
+  gameType?: string,
+): Promise<Game | null> {
+  const row = gameType
+    ? await db.first<GameRow>(
+      `SELECT ${GAME_COLUMNS} FROM {games} WHERE group_id = ? AND game_type = ? ORDER BY created_at DESC, game_id DESC LIMIT 1`,
+      groupId,
+      gameType,
+    )
+    : await db.first<GameRow>(
+      `SELECT ${GAME_COLUMNS} FROM {games} WHERE group_id = ? ORDER BY created_at DESC, game_id DESC LIMIT 1`,
+      groupId,
+    )
   return row ? toGame(row) : null
 }
 
@@ -400,7 +424,8 @@ export async function getGame(db: PluginDB, gameId: string): Promise<Game | null
   return row ? toGame(row) : null
 }
 
-export async function expireGroup(db: PluginDB, groupId: string, now: number): Promise<Game | null> {
+/** 21 点专用超时结算；跨游戏生命周期请使用 game-lifecycle.ts。 */
+export async function expireGroup(db: PluginDB, groupId: string, now: number): Promise<BlackjackGame | null> {
   const row = await db.first<GameRow>(
     `
       UPDATE {games}
@@ -417,7 +442,10 @@ export async function expireGroup(db: PluginDB, groupId: string, now: number): P
     groupId,
     now,
   )
-  return row ? toGame(row) : null
+  if (!row) return null
+  const game = toGame(row)
+  if (game.game_type !== 'blackjack') throw new Error('21 点超时结算返回了错误类型')
+  return game
 }
 
 export async function expireAllBlackjack(db: PluginDB, now: number): Promise<number> {
@@ -448,19 +476,16 @@ export async function applyBlackjackAction(
     action: BlackjackAction
   },
   now: number,
-): Promise<ActionResult> {
+): Promise<ActionResult<BlackjackGame>> {
   const current = await getGame(db, input.gameId)
   if (!current) return { ok: false, reason: 'not_found' }
   if (current.group_id !== input.groupId || current.user_id !== input.userId) {
     return { ok: false, reason: 'forbidden', game: current }
   }
+  if (!isBlackjackGame(current)) return { ok: false, reason: 'conflict', game: current }
 
   const currentBalance = await getBalance(db, input.groupId, input.userId)
-  if (current.status === 'finished' || current.version !== input.expectedVersion) {
-    return { ok: true, game: current, stale: true }
-  }
-
-  if (current.expires_at <= now) {
+  if (current.status === 'playing' && current.expires_at <= now) {
     const expired = await expireGroup(db, input.groupId, now)
     const game = expired ?? await getGame(db, input.gameId)
     return {
@@ -469,6 +494,10 @@ export async function applyBlackjackAction(
       game: game ?? current,
       balance: await getBalance(db, input.groupId, input.userId),
     }
+  }
+
+  if (current.status === 'finished' || current.version !== input.expectedVersion) {
+    return { ok: true, game: current, stale: true }
   }
 
   if (input.action === 'double' && !canDouble(current.state)) {
@@ -617,6 +646,7 @@ export async function applyBlackjackAction(
     if (chargeDouble && balance < extraBet) {
       return { ok: false, reason: 'insufficient', game, balance }
     }
+    if (!isBlackjackGame(game)) return { ok: false, reason: 'conflict', game, balance }
     if (game.status === 'finished' || game.version !== input.expectedVersion) {
       return { ok: true, game, stale: true }
     }
@@ -645,6 +675,7 @@ export async function applyBlackjackAction(
 
   const game = await getGame(db, input.gameId)
   if (!game) return { ok: false, reason: 'not_found' }
+  if (!isBlackjackGame(game)) return { ok: false, reason: 'conflict', game }
   return { ok: true, game }
 }
 

@@ -2,7 +2,7 @@ import { button, keyboard, type Button, type OutgoingMessage } from '@qqbot/sdk'
 import { canDouble, outcomeLabel, type BlackjackAction } from './blackjack.js'
 import { formatCard, handValue } from './cards.js'
 import type { Config } from './config.js'
-import type { Game } from './store.js'
+import type { BlackjackGame, ScratchGame } from './store.js'
 
 export interface RenderOptions {
   now: number
@@ -64,7 +64,7 @@ function scoreText(cards: Parameters<typeof handValue>[0]): string {
   return soft && total <= 21 ? `软 ${total}` : `${total} 点`
 }
 
-function cardTable(game: Game, dealerHidden: boolean): string[] {
+function cardTable(game: BlackjackGame, dealerHidden: boolean): string[] {
   const dealerCards = dealerHidden
     ? [formatCard(game.state.dealer[0]!), '??']
     : game.state.dealer.map(formatCard)
@@ -92,7 +92,7 @@ function countdown(ms: number): string {
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-function actionButton(game: Game, action: BlackjackAction): Button {
+function actionButton(game: BlackjackGame, action: BlackjackAction): Button {
   const data = `bj:${game.game_id}:${game.version}:${action}`
   return button.callback(ACTION_LABELS[action], data, {
     id: ACTION_IDS[action],
@@ -102,7 +102,7 @@ function actionButton(game: Game, action: BlackjackAction): Button {
   })
 }
 
-function resultLine(game: Game): string {
+function resultLine(game: BlackjackGame): string {
   const chips = game.chips_enabled
   const bet = game.bet
   const payout = game.payout
@@ -126,7 +126,7 @@ function resultLine(game: Game): string {
   }
 }
 
-function renderContent(game: Game, options: RenderOptions): { text: string; markdown: string } {
+function renderContent(game: BlackjackGame, options: RenderOptions): { text: string; markdown: string } {
   const playing = game.status === 'playing'
   const dealerHidden = playing && game.state.dealer.length > 1
   const title = playing ? '🎴 21点 · 进行中' : `🏁 21点 · ${outcomeLabel(game.result ?? 'loss')}`
@@ -186,7 +186,7 @@ function renderContent(game: Game, options: RenderOptions): { text: string; mark
   return { text, markdown }
 }
 
-export function renderBlackjack(game: Game, options: RenderOptions): OutgoingMessage {
+export function renderBlackjack(game: BlackjackGame, options: RenderOptions): OutgoingMessage {
   const playing = game.status === 'playing'
   const content = renderContent(game, options)
   const message = { text: content.text, markdown: { content: content.markdown } }
@@ -200,6 +200,120 @@ export function renderBlackjack(game: Game, options: RenderOptions): OutgoingMes
   return { ...message, keyboard: keyboard([buttons]) }
 }
 
+function scratchcardCellVisible(game: ScratchGame, index: number): boolean {
+  return game.status === 'finished' || game.state.cells[index]?.revealed === true
+}
+
+function scratchcardCellLabel(game: ScratchGame, index: number): string {
+  if (!scratchcardCellVisible(game, index)) return '？'
+  const cell = game.state.cells[index]
+  if (!cell) return '？'
+  return cell.prize > 0 ? `+${cell.prize}` : cell.symbol
+}
+
+function scratchcardTable(game: ScratchGame): string[] {
+  const rows: string[] = []
+  for (let start = 0; start < 9; start += 3) {
+    const cells = [0, 1, 2].map((offset) => padDisplay(scratchcardCellLabel(game, start + offset), 6))
+    rows.push(cells.join('　│　'))
+    if (start < 6) rows.push('─'.repeat(28))
+  }
+  return rows
+}
+
+function scratchcardPrize(game: ScratchGame): number {
+  return game.state.cells.reduce(
+    (total, cell, index) => total + (scratchcardCellVisible(game, index) ? cell.prize : 0),
+    0,
+  )
+}
+
+function scratchcardButton(game: ScratchGame, index: number): Button {
+  return button.callback(scratchcardCellLabel(game, index), `sc:${game.game_id}:${game.version}:${index}`, {
+    id: `sc_cell_${index}`,
+    permission: { type: 0, specify_user_ids: [game.user_id] },
+    unsupportTips: '请改用 /刮刮卡 状态 查看最新刮刮卡',
+  })
+}
+
+function renderScratchcardContent(
+  game: ScratchGame,
+  options: RenderOptions,
+): { text: string; markdown: string } {
+  const playing = game.status === 'playing'
+  const revealed = game.state.cells.filter((cell) => cell.revealed).length
+  const prize = scratchcardPrize(game)
+  const title = playing
+    ? '🎁 刮刮卡 · 进行中'
+    : game.result === 'timeout'
+      ? '🎁 刮刮卡 · 超时自动刮完'
+      : '🎁 刮刮卡 · 已完成'
+  const plainPlayer = (game.user_name || game.user_id).replace(/\s+/g, ' ').trim()
+  const table = scratchcardTable(game)
+  const textDetails: string[] = []
+  const markdownDetails: string[] = []
+  const addDetail = (label: string, value: string) => {
+    textDetails.push(`${label}：${value}`)
+    markdownDetails.push(`**${label}**　${value}`)
+  }
+
+  addDetail('📋 进度', `${playing ? revealed : 9}/9`)
+  addDetail('🎟️ 累计奖金', String(prize))
+  if (game.chips_enabled) {
+    addDetail('💰 成本', String(game.bet))
+    addDetail('📈 净收益', String(prize - game.bet))
+    if (options.balance !== undefined) addDetail('🎫 你的余额', String(options.balance))
+  }
+  if (playing) addDetail('⏳ 剩余时间', countdown(game.expires_at - options.now))
+
+  const notes: string[] = []
+  if (options.note) notes.push(options.note)
+  if (!game.chips_enabled) {
+    notes.push(playing
+      ? '免费局：点击“？”逐格刮开，奖金仅展示，不计入筹码。'
+      : '免费局：奖金仅展示，不计入筹码。')
+  } else {
+    if (game.chips_enabled && options.chipsCurrentlyEnabled === false) {
+      notes.push('筹码系统当前已关闭，本局仍按开局时的原成本结算。')
+    }
+    if (playing && !options.note) notes.push('点击“？”逐格刮开，中奖当场入账。')
+  }
+
+  const text = [
+    title,
+    `👤 ${plainPlayer}`,
+    '',
+    '🎴 刮刮卡',
+    ...table,
+    ...(textDetails.length ? ['', ...textDetails] : []),
+    ...(notes.length ? ['', ...notes.map((note) => `📌 ${note}`)] : []),
+  ].join('\n')
+  const markdown = [
+    `## ${title}`,
+    '',
+    `**玩家**　${escapeMarkdown(plainPlayer)}`,
+    '',
+    '**刮刮卡**',
+    ...table,
+    ...(markdownDetails.length ? ['', ...markdownDetails] : []),
+    ...(notes.length ? ['', ...notes.map((note) => `> ${escapeMarkdown(note)}`)] : []),
+  ].join('\n')
+
+  return { text, markdown }
+}
+
+export function renderScratchcard(game: ScratchGame, options: RenderOptions): OutgoingMessage {
+  const playing = game.status === 'playing'
+  const content = renderScratchcardContent(game, options)
+  const message = { text: content.text, markdown: { content: content.markdown } }
+  if (!playing || !options.interactive) return message
+
+  const rows = [0, 1, 2].map((row) =>
+    [0, 1, 2].map((column) => scratchcardButton(game, row * 3 + column)),
+  )
+  return { ...message, keyboard: keyboard(rows) }
+}
+
 export function renderHelp(config: Config): string {
   return [
     '🎮 小游戏菜单',
@@ -207,6 +321,8 @@ export function renderHelp(config: Config): string {
     '/21点 — 按默认注开局',
     '/21点 金额 — 指定注额开局',
     '/21点 状态 — 查看当前或最近一局',
+    '/刮刮卡 — 开一张 3×3 刮刮卡',
+    '/刮刮卡 状态 — 查看当前或最近一张刮刮卡',
     '/签到 — 领取签到筹码',
     '/筹码 — 查看余额与 21 点战绩',
     '',
@@ -215,6 +331,7 @@ export function renderHelp(config: Config): string {
       ? `下注范围 ${config.blackjack_min_bet}–${config.blackjack_max_bet}，默认 ${config.blackjack_default_bet}`
       : '当前所有新游戏免费，只看输赢',
     `🕒 牌局 ${Math.round(config.blackjack_timeout_seconds / 60)} 分钟无操作判负`,
+    `🕒 刮刮卡：${config.chips_enabled ? `每张 ${config.scratchcard_cost} 筹码` : '当前免费'}，${config.scratchcard_timeout_seconds} 秒未操作自动刮完`,
     `🕒 局间冷却：${config.blackjack_cooldown_seconds} 秒（全群）`,
     '',
     '21点规则：',
@@ -222,5 +339,11 @@ export function renderHelp(config: Config): string {
     '· 庄家补到 17 点，软 17 也停',
     '· Blackjack 按 3:2 赔付，半点向下取整；平局退注',
     '· 全群同时只有一桌，仅开局者能操作',
+    '',
+    '刮刮卡规则：',
+    '· 每格独立：+30 1%、+10 3%、+5 10%，其余为符号',
+    '· 付费局中奖当场入账；9 格刮完结束；超时自动刮完',
+    '· 免费局奖金仅展示，不计入筹码',
+    '· 与 21 点共享全群活跃局和局间冷却，仅开局者能操作',
   ].join('\n')
 }
