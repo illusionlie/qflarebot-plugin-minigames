@@ -1,10 +1,11 @@
 import type { OutgoingMessage } from '@qqbot/sdk'
-import { runButton, runCommand } from '@qqbot/sdk/testing'
+import { createMockContext, createMockSession, runButton, runCommand } from '@qqbot/sdk/testing'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { dealBlackjack, initialOutcome } from '../src/blackjack.js'
 import type { RandomSource } from '../src/cards.js'
 import { defaultConfig, type Config } from '../src/config.js'
 import plugin from '../src/index.js'
+import { rpsButton } from '../src/commands.js'
 import {
   applyBlackjackAction,
   getActiveGame,
@@ -613,14 +614,14 @@ describe('minigames commands and buttons', () => {
     expect(textOf(status.replies[0])).toContain(`${emoji} ${label}`)
   })
 
-  it('/猜拳 pk 等待房间对 owner 隐藏加入按钮，其他群友状态消息提供 rps_join', async () => {
+  it('/猜拳 pk 初始消息直接提供 rps_join，其他群友状态消息也保留加入按钮', async () => {
     const config = { ...defaultConfig, chips_enabled: false }
     const created = await runCommand(plugin, '猜拳 pk', '', { session: session(), ctx: options(config) })
     expect(created.replies).toHaveLength(1)
     const ownerMessage = created.replies[0]
     if (!ownerMessage || typeof ownerMessage === 'string') throw new Error('猜拳 PK 应返回消息对象')
     expect(ownerMessage.text).toContain('猜拳 PK · 等待挑战者')
-    expect(ownerMessage.keyboard).toBeUndefined()
+    expect(ownerMessage.keyboard?.content?.rows[0]?.buttons.map((item) => item.id)).toEqual(['rps_join'])
 
     const game = await activeRpsGame()
     const otherStatus = await runCommand(plugin, '猜拳 状态', '', {
@@ -658,16 +659,68 @@ describe('minigames commands and buttons', () => {
     expect(selfJoin.session.sent).toHaveLength(0)
   })
 
+  it('按钮回调缺少昵称时查询群成员接口，并沿用查询结果显示上下方与结算名称', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    await runCommand(plugin, '猜拳 pk', '', { session: session(), ctx: options(config) })
+    const waiting = await activeRpsGame()
+    let memberCalls = 0
+    const ctx = createMockContext(plugin, options(config))
+    ctx.api.group.member = async (groupId: string, userId: string) => {
+      memberCalls += 1
+      expect(groupId).toBe('G1')
+      expect(userId).toBe('U2')
+      return {
+        member_openid: userId,
+        username: '接口返回昵称',
+        member_role: 'member',
+        bot: false,
+        joined_at: '',
+      }
+    }
+    const buttonData = `rps:${waiting.game_id}:join`
+    const joinSession = createMockSession({
+      scene: 'group',
+      targetId: 'G1',
+      userId: 'U2',
+      userName: '',
+      interaction: { buttonId: 'rps_join', buttonData },
+    })
+    const code = await rpsButton({
+      session: joinSession,
+      ctx,
+      interaction: joinSession.interaction!,
+      buttonId: 'rps_join',
+      buttonData,
+    })
+    expect(memberCalls).toBe(1)
+    expect(code).toBeUndefined()
+    expect(textOf(joinSession.replies[0])).toContain('下方：接口返回昵称')
+    expect((await activeRpsGame()).state.players[1]?.name).toBe('接口返回昵称')
+
+    await runButton(plugin, 'rps_p1_rock', rpsPayload(waiting.game_id, 'p1', 'rock'), {
+      session: session(),
+      ctx: options(config),
+    })
+    const settled = await runButton(plugin, 'rps_p2_paper', rpsPayload(waiting.game_id, 'p2', 'paper'), {
+      session: session('U2', ''),
+      ctx: options(config),
+    })
+    expect(textOf(settled.session.replies[0])).toContain('下方：接口返回昵称')
+    expect(textOf(settled.session.replies[0])).toContain('接口返回昵称 获胜')
+  })
+
   it('加入后新消息有上下两区共 6 个唯一按钮，权限分别指向双方', async () => {
     const { joined, game } = await startJoinedRpsPvp()
     const message = joined.session.replies[0]
     if (!message || typeof message === 'string') throw new Error('加入后应返回键盘消息')
 
     const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
-    expect(visibleText).toContain('上方 · 测试玩家')
-    expect(visibleText).toContain('下方 · 挑战者')
-    expect(message.markdown?.content).toContain('**上方 · 测试玩家**')
-    expect(message.markdown?.content).toContain('**下方 · 挑战者**')
+    expect(visibleText).toContain('上方：测试玩家')
+    expect(visibleText).toContain('下方：挑战者')
+    expect(message.markdown?.content).toContain('**上方：测试玩家**')
+    expect(message.markdown?.content).toContain('**下方：挑战者**')
+    const text = message.text ?? ''
+    expect(text.indexOf('双方已就位')).toBeLessThan(text.indexOf('上方：'))
 
     const rows = message.keyboard?.content?.rows ?? []
     expect(rows.map((row) => row.buttons.length)).toEqual([3, 3])

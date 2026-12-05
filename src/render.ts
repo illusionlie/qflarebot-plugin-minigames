@@ -406,8 +406,8 @@ function renderRpsContent(
     const zone = game.state.mode === 'pvp' ? (index === 0 ? '上方' : '下方') : '你'
     const choice = playing && player.choice ? '已出拳' : rpsChoiceText(player.choice)
     const payout = !playing && game.chips_enabled ? `　返还 ${player.payout}` : ''
-    textPlayers.push(`${zone} · ${plainName}　${choice}${payout}`)
-    markdownPlayers.push(`**${zone} · ${escapeMarkdown(plainName)}**　${choice}${payout}`)
+    textPlayers.push(`${zone}：${plainName}　${choice}${payout}`)
+    markdownPlayers.push(`**${zone}：${escapeMarkdown(plainName)}**　${choice}${payout}`)
   })
 
   if (game.state.mode === 'pve' && game.state.botChoice) {
@@ -426,18 +426,18 @@ function renderRpsContent(
   const text = [
     title,
     ...(textDetails.length ? ['', ...textDetails] : []),
+    ...(notes.length ? ['', ...notes.map((note) => `📌 ${note}`)] : []),
     '',
     ...textPlayers,
     ...(result ? ['', result] : []),
-    ...(notes.length ? ['', ...notes.map((note) => `📌 ${note}`)] : []),
   ].join('\n')
   const markdown = [
     `## ${title}`,
     ...(markdownDetails.length ? ['', ...markdownDetails] : []),
+    ...(notes.length ? ['', ...notes.map((note) => `> ${escapeMarkdown(note)}`)] : []),
     '',
     ...markdownPlayers,
     ...(markdownResult ? ['', `**${markdownResult}**`] : []),
-    ...(notes.length ? ['', ...notes.map((note) => `> ${escapeMarkdown(note)}`)] : []),
   ].join('\n')
   return { text, markdown }
 }
@@ -449,7 +449,6 @@ export function renderRps(game: RpsGame, options: RenderOptions): OutgoingMessag
   if (!playing || !options.interactive) return message
 
   if (game.state.phase === 'waiting_accept') {
-    if (options.viewerUserId === game.user_id) return message
     return { ...message, keyboard: keyboard([[rpsJoinButton(game)]]) }
   }
 

@@ -1,3 +1,4 @@
+import { qqAt } from '@qqbot/sdk'
 import type {
   ButtonInput,
   CommandInput,
@@ -669,6 +670,24 @@ export async function scratchcardButton(input: ButtonInput<Config>): Promise<Out
   }
 }
 
+async function resolveRpsJoinName(input: ButtonInput<Config>): Promise<string> {
+  const { session, ctx } = input
+  const direct = session.groupNickname?.trim() || session.userName?.trim()
+  if (direct) return direct
+
+  try {
+    const member = await ctx.api.group.member(session.targetId, session.userId)
+    return member.username?.trim() || qqAt(session.userId)
+  } catch (error) {
+    ctx.logger.warn('猜拳加入者昵称查询失败', {
+      groupId: session.targetId,
+      userId: session.userId,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return qqAt(session.userId)
+  }
+}
+
 export async function rpsButton(input: ButtonInput<Config>): Promise<OutgoingMessage | number | undefined> {
   if (input.session.scene !== 'group') return 4
   const payload = parseRpsButtonPayload(input.buttonId, input.buttonData)
@@ -687,7 +706,7 @@ export async function rpsButton(input: ButtonInput<Config>): Promise<OutgoingMes
       const result = await joinRps(ctx.db, {
         groupId: session.targetId,
         userId: session.userId,
-        userName: session.userName,
+        userName: await resolveRpsJoinName(input),
         gameId: game.game_id,
       }, now)
       if (!result.ok) {

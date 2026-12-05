@@ -423,25 +423,22 @@ describe('renderRps', () => {
     })
   })
 
-  it('PK 等待阶段对 owner 隐藏加入按钮，对其他群友展示全员可点的 rps_join', () => {
+  it('PK 等待阶段对 owner 和其他群友都展示全员可点的 rps_join', () => {
     const game = makeRpsPvpGame({}, { phase: 'waiting_accept' })
-    const owner = renderRps(game, { now: NOW, interactive: true, viewerUserId: 'U1' })
-    expect(typeof owner).not.toBe('string')
-    if (typeof owner === 'string') return
-    expect(owner.text).toContain('猜拳 PK · 等待挑战者')
-    expect(owner.keyboard).toBeUndefined()
-
-    const other = renderRps(game, { now: NOW, interactive: true, viewerUserId: 'U2' })
-    expect(typeof other).not.toBe('string')
-    if (typeof other === 'string') return
-    const rows = other.keyboard?.content?.rows ?? []
-    expect(rows).toHaveLength(1)
-    expect(rows[0]?.buttons.map((item) => item.id)).toEqual(['rps_join'])
-    expect(rows[0]?.buttons[0]?.action).toMatchObject({
-      type: 1,
-      data: `rps:${GAME_ID}:join`,
-      permission: { type: 2 },
-    })
+    for (const viewerUserId of ['U1', 'U2']) {
+      const message = renderRps(game, { now: NOW, interactive: true, viewerUserId })
+      expect(typeof message).not.toBe('string')
+      if (typeof message === 'string') return
+      expect(message.text).toContain('猜拳 PK · 等待挑战者')
+      const rows = message.keyboard?.content?.rows ?? []
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.buttons.map((item) => item.id)).toEqual(['rps_join'])
+      expect(rows[0]?.buttons[0]?.action).toMatchObject({
+        type: 1,
+        data: `rps:${GAME_ID}:join`,
+        permission: { type: 2 },
+      })
+    }
   })
 
   it('PK 出拳阶段有上下两区共 6 个唯一按钮，权限分别指向双方', () => {
@@ -454,8 +451,8 @@ describe('renderRps', () => {
     if (typeof message === 'string') return
 
     const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
-    expect(visibleText).toContain('上方 · 测试玩家')
-    expect(visibleText).toContain('下方 · 挑战者')
+    expect(visibleText).toContain('上方：测试玩家')
+    expect(visibleText).toContain('下方：挑战者')
     const rows = message.keyboard?.content?.rows ?? []
     expect(rows.map((row) => row.buttons.length)).toEqual([3, 3])
     const buttons = rows.flatMap((row) => row.buttons)
