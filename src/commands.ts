@@ -1,7 +1,7 @@
-import { qqAt } from '@qqbot/sdk'
 import type {
   ButtonInput,
   CommandInput,
+  EventInput,
   OutgoingMessage,
   PluginContext,
   Session,
@@ -26,6 +26,12 @@ import {
   startScratchcard,
 } from './scratchcard-store.js'
 import { checkIn, getBalance, getLastCheckin } from './chips.js'
+import {
+  cacheMemberName,
+  fallbackMemberName,
+  getCachedMemberName,
+  isUsableMemberName,
+} from './member-names.js'
 import { renderBlackjack, renderHelp, renderRps, renderScratchcard, type RenderOptions } from './render.js'
 
 const GROUP_ONLY = '这个游戏只能在群里使用。'
@@ -47,12 +53,37 @@ async function inGroup(
 ): Promise<OutgoingMessage> {
   if (input.session.scene !== 'group') return GROUP_ONLY
   try {
+    await cacheMemberName(
+      input.ctx.db,
+      input.session.targetId,
+      input.session.userId,
+      input.session.groupNickname ?? input.session.userName,
+    )
     return await handler(input)
   } catch (error) {
     input.ctx.logger.error('小游戏处理命令出错', {
       error: error instanceof Error ? error.stack ?? error.message : String(error),
     })
     return '处理请求时出错，请稍后再试。'
+  }
+}
+
+export async function groupMemberNameEvent(input: EventInput<Config>): Promise<void> {
+  const { session, ctx } = input
+  if (session.scene !== 'group') return
+  try {
+    await cacheMemberName(
+      ctx.db,
+      session.targetId,
+      session.userId,
+      session.groupNickname ?? session.userName,
+    )
+  } catch (error) {
+    ctx.logger.warn('群成员昵称缓存失败', {
+      groupId: session.targetId,
+      userId: session.userId,
+      error: error instanceof Error ? error.message : String(error),
+    })
   }
 }
 
@@ -673,19 +704,28 @@ export async function scratchcardButton(input: ButtonInput<Config>): Promise<Out
 async function resolveRpsJoinName(input: ButtonInput<Config>): Promise<string> {
   const { session, ctx } = input
   const direct = session.groupNickname?.trim() || session.userName?.trim()
-  if (direct) return direct
+  if (isUsableMemberName(direct, session.userId)) {
+    await cacheMemberName(ctx.db, session.targetId, session.userId, direct)
+    return direct
+  }
+
+  const cached = await getCachedMemberName(ctx.db, session.targetId, session.userId)
+  if (cached) return cached
 
   try {
     const member = await ctx.api.group.member(session.targetId, session.userId)
-    return member.username?.trim() || qqAt(session.userId)
+    if (isUsableMemberName(member.username, session.userId)) {
+      await cacheMemberName(ctx.db, session.targetId, session.userId, member.username)
+      return member.username.trim()
+    }
   } catch (error) {
     ctx.logger.warn('猜拳加入者昵称查询失败', {
       groupId: session.targetId,
       userId: session.userId,
       error: error instanceof Error ? error.message : String(error),
     })
-    return qqAt(session.userId)
   }
+  return fallbackMemberName(session.userId)
 }
 
 export async function rpsButton(input: ButtonInput<Config>): Promise<OutgoingMessage | number | undefined> {

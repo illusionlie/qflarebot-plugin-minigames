@@ -91,7 +91,18 @@
     }
   ],
   "regex": [],
-  "events": [],
+  "events": [
+    {
+      "event": [
+        "qq.group.at_message"
+      ]
+    },
+    {
+      "event": [
+        "qq.group.message"
+      ]
+    }
+  ],
   "buttons": [
     {
       "id": "bj_hit",

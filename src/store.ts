@@ -207,6 +207,14 @@ export async function initSchema(db: PluginDB): Promise<void> {
       last_checkin_at INTEGER NOT NULL,
       PRIMARY KEY(group_id, user_id)
     ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS {member_names} (
+      group_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(group_id, user_id)
+    ) WITHOUT ROWID;
   `)
 
   try {

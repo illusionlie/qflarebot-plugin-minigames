@@ -5,7 +5,7 @@ import { dealBlackjack, initialOutcome } from '../src/blackjack.js'
 import type { RandomSource } from '../src/cards.js'
 import { defaultConfig, type Config } from '../src/config.js'
 import plugin from '../src/index.js'
-import { rpsButton } from '../src/commands.js'
+import { groupMemberNameEvent, rpsButton } from '../src/commands.js'
 import {
   applyBlackjackAction,
   getActiveGame,
@@ -707,6 +707,78 @@ describe('minigames commands and buttons', () => {
     })
     expect(textOf(settled.session.replies[0])).toContain('下方：接口返回昵称')
     expect(textOf(settled.session.replies[0])).toContain('接口返回昵称 获胜')
+  })
+
+  it('群消息缓存昵称后，按钮加入优先使用缓存且不依赖成员接口', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const cacheCtx = createMockContext(plugin, options(config))
+    const cacheSession = createMockSession({
+      scene: 'group',
+      targetId: 'G1',
+      userId: 'U2',
+      userName: 'QQ昵称',
+      groupNickname: '缓存群昵称',
+    })
+    await groupMemberNameEvent({ session: cacheSession, ctx: cacheCtx })
+
+    await runCommand(plugin, '猜拳 pk', '', { session: session(), ctx: options(config) })
+    const waiting = await activeRpsGame()
+    const ctx = createMockContext(plugin, options(config))
+    let memberCalls = 0
+    ctx.api.group.member = async () => {
+      memberCalls += 1
+      throw new Error('mock permission denied')
+    }
+    const buttonData = `rps:${waiting.game_id}:join`
+    const joinSession = createMockSession({
+      scene: 'group',
+      targetId: 'G1',
+      userId: 'U2',
+      userName: '',
+      interaction: { buttonId: 'rps_join', buttonData },
+    })
+    const code = await rpsButton({
+      session: joinSession,
+      ctx,
+      interaction: joinSession.interaction!,
+      buttonId: 'rps_join',
+      buttonData,
+    })
+
+    expect(code).toBeUndefined()
+    expect(memberCalls).toBe(0)
+    expect(textOf(joinSession.replies[0])).toContain('下方：缓存群昵称')
+    expect((await activeRpsGame()).state.players[1]?.name).toBe('缓存群昵称')
+  })
+
+  it('无昵称缓存且成员接口失败时回退为群友加 OpenID 后四位', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    await runCommand(plugin, '猜拳 pk', '', { session: session(), ctx: options(config) })
+    const waiting = await activeRpsGame()
+    const ctx = createMockContext(plugin, options(config))
+    ctx.api.group.member = async () => {
+      throw new Error('mock permission denied')
+    }
+    const buttonData = `rps:${waiting.game_id}:join`
+    const joinSession = createMockSession({
+      scene: 'group',
+      targetId: 'G1',
+      userId: 'member-openid-1234',
+      userName: '',
+      interaction: { buttonId: 'rps_join', buttonData },
+    })
+    const code = await rpsButton({
+      session: joinSession,
+      ctx,
+      interaction: joinSession.interaction!,
+      buttonId: 'rps_join',
+      buttonData,
+    })
+
+    expect(code).toBeUndefined()
+    expect(textOf(joinSession.replies[0])).toContain('下方：群友1234')
+    expect(textOf(joinSession.replies[0])).not.toContain('<@')
+    expect((await activeRpsGame()).state.players[1]?.name).toBe('群友1234')
   })
 
   it('加入后新消息有上下两区共 6 个唯一按钮，权限分别指向双方', async () => {

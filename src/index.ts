@@ -3,6 +3,7 @@ import { configSchema, defaultConfig, type Config } from './config.js'
 import {
   blackjackButton,
   checkinCommand,
+  groupMemberNameEvent,
   helpCommand,
   rpsButton,
   rpsCommand,
@@ -30,6 +31,9 @@ export default definePlugin<Config>({
 
   hooks: {
     async onInstall(ctx) {
+      await initSchema(ctx.db)
+    },
+    async onEnable(ctx) {
       await initSchema(ctx.db)
     },
   },
@@ -113,6 +117,11 @@ export default definePlugin<Config>({
     rps_p2_rock: { dataPattern: '^rps:', handler: rpsButton },
     rps_p2_paper: { dataPattern: '^rps:', handler: rpsButton },
     rps_p2_scissors: { dataPattern: '^rps:', handler: rpsButton },
+  },
+
+  events: {
+    'qq.group.at_message': groupMemberNameEvent,
+    'qq.group.message': groupMemberNameEvent,
   },
 
   cron: {
