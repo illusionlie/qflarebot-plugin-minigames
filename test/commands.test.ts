@@ -11,7 +11,9 @@ import {
   initSchema,
   latestGame,
   startBlackjack,
+  type RpsGame,
 } from '../src/store.js'
+import type { RpsChoice } from '../src/rps.js'
 import { startScratchcard } from '../src/scratchcard-store.js'
 import { createSqliteDb, type SqliteTestDB } from './sqlite.js'
 
@@ -80,6 +82,32 @@ describe('minigames commands and buttons', () => {
     return `sc:${gameId}:${cellIndex}`
   }
 
+  const rpsChoices = ['rock', 'paper', 'scissors'] as const
+
+  function rpsPayload(gameId: string, slot: 'pve' | 'p1' | 'p2', choice: RpsChoice): string {
+    return `rps:${gameId}:${slot}:${choice}`
+  }
+
+  async function activeRpsGame(groupId = 'G1'): Promise<RpsGame> {
+    const game = await getActiveGame(harness.db, groupId)
+    expect(game?.game_type).toBe('rps')
+    if (!game || game.game_type !== 'rps') throw new Error('测试猜拳牌局未开始')
+    return game
+  }
+
+  async function startJoinedRpsPvp(config: Config = { ...defaultConfig, chips_enabled: false }) {
+    await runCommand(plugin, '猜拳 pk', '', { session: session(), ctx: options(config) })
+    const waiting = await activeRpsGame()
+    const joined = await runButton(plugin, 'rps_join', `rps:${waiting.game_id}:join`, {
+      session: session('U2', '挑战者'),
+      ctx: options(config),
+    })
+    expect(joined.code).toBeUndefined()
+    expect(joined.session.replies).toHaveLength(1)
+    expect(joined.session.sent).toHaveLength(0)
+    return { waiting, joined, game: await activeRpsGame() }
+  }
+
   it('只允许在群聊中使用游戏命令', async () => {
     const result = await runCommand(plugin, '21点', '', {
       session: { scene: 'c2c', targetId: 'U1', userId: 'U1' },
@@ -128,6 +156,10 @@ describe('minigames commands and buttons', () => {
 
     const help = await runCommand(plugin, '小游戏帮助', '', { session: session(), ctx: options() })
     expect(textOf(help.replies[0])).toContain('/21点')
+    expect(textOf(help.replies[0])).toContain('/猜拳')
+    expect(textOf(help.replies[0])).toContain('/猜拳 pk')
+    expect(textOf(help.replies[0])).toContain('猜拳规则')
+    expect(textOf(help.replies[0])).toContain('石头胜剪刀，剪刀胜布，布胜石头')
     expect(textOf(help.replies[0])).toContain('/签到')
   })
 
@@ -515,6 +547,348 @@ describe('minigames commands and buttons', () => {
     expect(repeated.code).toBe(3)
     expect(repeated.session.replies).toHaveLength(0)
     expect(repeated.session.sent).toHaveLength(0)
+  })
+
+  it('/猜拳无参数返回三个按钮，按钮 ID 与权限只指向开局者', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const result = await runCommand(plugin, '猜拳', '', { session: session(), ctx: options(config) })
+    expect(result.replies).toHaveLength(1)
+    expect(result.sent).toHaveLength(0)
+
+    const message = result.replies[0]
+    if (!message || typeof message === 'string') throw new Error('猜拳应返回键盘消息')
+    expect(message.markdown?.content).toContain('## ✊ 猜拳 · 人机对局')
+    expect(message.text).toContain('猜拳 · 人机对局')
+    expect(message.text).not.toMatch(/[*#`]/)
+
+    const rows = message.keyboard?.content?.rows ?? []
+    expect(rows).toHaveLength(1)
+    const buttons = rows[0]?.buttons ?? []
+    expect(buttons.map((item) => item.id)).toEqual(['rps_rock', 'rps_paper', 'rps_scissors'])
+    buttons.forEach((item) => {
+      expect(item.action.permission).toEqual({ type: 0, specify_user_ids: ['U1'] })
+      expect(item.render_data.visited_label).toBe('已出拳')
+      expect(item.group_id).toBeUndefined()
+    })
+
+    const game = await activeRpsGame()
+    buttons.forEach((item, index) => {
+      expect(item.action.data).toBe(rpsPayload(game.game_id, 'pve', rpsChoices[index]!))
+    })
+    expect(game).toMatchObject({ status: 'playing', version: 1 })
+    expect(game.state).toMatchObject({ mode: 'pve', phase: 'waiting_choices', botChoice: null })
+  })
+
+  it.each([
+    { arg: '石头', choice: 'rock', label: '石头', emoji: '✊' },
+    { arg: '剪刀', choice: 'scissors', label: '剪刀', emoji: '✌️' },
+    { arg: '布', choice: 'paper', label: '布', emoji: '✋' },
+    { arg: '✊', choice: 'rock', label: '石头', emoji: '✊' },
+    { arg: '✌️', choice: 'scissors', label: '剪刀', emoji: '✌️' },
+    { arg: '✋', choice: 'paper', label: '布', emoji: '✋' },
+  ] as const)('/猜拳 $arg 直接结算并展示双方手势', async ({ arg, choice, label, emoji }) => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const result = await runCommand(plugin, '猜拳', arg, { session: session(), ctx: options(config) })
+    expect(result.replies).toHaveLength(1)
+    expect(result.sent).toHaveLength(0)
+
+    const message = result.replies[0]
+    if (!message || typeof message === 'string') throw new Error('猜拳结算应返回消息对象')
+    const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
+    expect(message.markdown?.content).toContain('## ✊ 猜拳 · 结算')
+    expect(visibleText).toContain(`${emoji} ${label}`)
+    expect(visibleText).toMatch(/你赢了|机器人赢了|平局/)
+    expect(message.keyboard).toBeUndefined()
+
+    const game = await latestGame(harness.db, 'G1', 'rps')
+    expect(game).toMatchObject({ game_type: 'rps', status: 'finished', result: 'complete', version: 2 })
+    if (!game || game.game_type !== 'rps') throw new Error('缺少猜拳结算牌局')
+    expect(game.state.phase).toBe('finished')
+    expect(game.state.players[0]?.choice).toBe(choice)
+    expect(game.state.botChoice).not.toBeNull()
+    expect(await getActiveGame(harness.db, 'G1')).toBeNull()
+
+    const status = await runCommand(plugin, '猜拳 状态', '', { session: session(), ctx: options(config) })
+    expect(textOf(status.replies[0])).toContain('猜拳 · 结算')
+    expect(textOf(status.replies[0])).toContain(`${emoji} ${label}`)
+  })
+
+  it('/猜拳 pk 等待房间对 owner 隐藏加入按钮，其他群友状态消息提供 rps_join', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const created = await runCommand(plugin, '猜拳 pk', '', { session: session(), ctx: options(config) })
+    expect(created.replies).toHaveLength(1)
+    const ownerMessage = created.replies[0]
+    if (!ownerMessage || typeof ownerMessage === 'string') throw new Error('猜拳 PK 应返回消息对象')
+    expect(ownerMessage.text).toContain('猜拳 PK · 等待挑战者')
+    expect(ownerMessage.keyboard).toBeUndefined()
+
+    const game = await activeRpsGame()
+    const otherStatus = await runCommand(plugin, '猜拳 状态', '', {
+      session: session('U2', '挑战者'),
+      ctx: options(config),
+    })
+    expect(otherStatus.replies).toHaveLength(1)
+    const statusMessage = otherStatus.replies[0]
+    if (!statusMessage || typeof statusMessage === 'string') throw new Error('猜拳状态应返回键盘消息')
+    expect(statusMessage.text).toContain('点击加入按钮即可参加这局 PK')
+    const rows = statusMessage.keyboard?.content?.rows ?? []
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.buttons.map((item) => item.id)).toEqual(['rps_join'])
+    expect(rows[0]?.buttons[0]?.action).toMatchObject({
+      type: 1,
+      data: `rps:${game.game_id}:join`,
+      permission: { type: 2 },
+    })
+
+    const busyOther = await runCommand(plugin, '猜拳', '', {
+      session: session('U2', '挑战者'),
+      ctx: options(config),
+    })
+    const busyMessage = busyOther.replies[0]
+    if (!busyMessage || typeof busyMessage === 'string') throw new Error('忙碌局应返回键盘消息')
+    expect(busyMessage.text).toContain('猜拳 PK · 等待挑战者')
+    expect(busyMessage.keyboard?.content?.rows[0]?.buttons.map((item) => item.id)).toEqual(['rps_join'])
+
+    const selfJoin = await runButton(plugin, 'rps_join', `rps:${game.game_id}:join`, {
+      session: session(),
+      ctx: options(config),
+    })
+    expect(selfJoin.code).toBe(4)
+    expect(selfJoin.session.replies).toHaveLength(0)
+    expect(selfJoin.session.sent).toHaveLength(0)
+  })
+
+  it('加入后新消息有上下两区共 6 个唯一按钮，权限分别指向双方', async () => {
+    const { joined, game } = await startJoinedRpsPvp()
+    const message = joined.session.replies[0]
+    if (!message || typeof message === 'string') throw new Error('加入后应返回键盘消息')
+
+    const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
+    expect(visibleText).toContain('上方 · 测试玩家')
+    expect(visibleText).toContain('下方 · 挑战者')
+    expect(message.markdown?.content).toContain('**上方 · 测试玩家**')
+    expect(message.markdown?.content).toContain('**下方 · 挑战者**')
+
+    const rows = message.keyboard?.content?.rows ?? []
+    expect(rows.map((row) => row.buttons.length)).toEqual([3, 3])
+    const buttons = rows.flatMap((row) => row.buttons)
+    expect(buttons.map((item) => item.id)).toEqual([
+      'rps_p1_rock', 'rps_p1_paper', 'rps_p1_scissors',
+      'rps_p2_rock', 'rps_p2_paper', 'rps_p2_scissors',
+    ])
+    expect(new Set(buttons.map((item) => item.id)).size).toBe(6)
+    rows.forEach((row, rowIndex) => {
+      const slot = rowIndex === 0 ? 'p1' : 'p2'
+      const userId = rowIndex === 0 ? 'U1' : 'U2'
+      row.buttons.forEach((item, choiceIndex) => {
+        expect(item.action.permission).toEqual({ type: 0, specify_user_ids: [userId] })
+        expect(item.action.data).toBe(rpsPayload(game.game_id, slot, rpsChoices[choiceIndex]!))
+        expect(item.group_id).toBeUndefined()
+      })
+    })
+  })
+
+  it('第一人出拳静默，第二人出拳只发一条结算消息', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const { game } = await startJoinedRpsPvp(config)
+    const first = await runButton(plugin, 'rps_p1_rock', rpsPayload(game.game_id, 'p1', 'rock'), {
+      session: session(),
+      ctx: options(config),
+    })
+    expect(first.code).toBeUndefined()
+    expect(first.session.replies).toHaveLength(0)
+    expect(first.session.sent).toHaveLength(0)
+    expect(await activeRpsGame()).toMatchObject({ status: 'playing', version: 3 })
+
+    const status = await runCommand(plugin, '猜拳 状态', '', { session: session(), ctx: options(config) })
+    const statusText = `${textOf(status.replies[0])}\n${typeof status.replies[0] === 'string' ? '' : status.replies[0]?.markdown?.content ?? ''}`
+    expect(statusText).toContain('已出拳')
+    expect(statusText).toContain('未出拳')
+    expect(statusText).not.toContain('✊ 石头')
+
+    const second = await runButton(plugin, 'rps_p2_paper', rpsPayload(game.game_id, 'p2', 'paper'), {
+      session: session('U2', '挑战者'),
+      ctx: options(config),
+    })
+    expect(second.code).toBeUndefined()
+    expect(second.session.replies).toHaveLength(1)
+    expect(second.session.sent).toHaveLength(0)
+    const settlement = second.session.replies[0]
+    if (!settlement || typeof settlement === 'string') throw new Error('猜拳结算应返回消息对象')
+    const visibleText = `${settlement.text}\n${settlement.markdown?.content ?? ''}`
+    expect(settlement.markdown?.content).toContain('## ✊ 猜拳 · 结算')
+    expect(visibleText).toContain('✊ 石头')
+    expect(visibleText).toContain('✋ 布')
+    expect(visibleText).toContain('挑战者 获胜')
+    expect(settlement.keyboard).toBeUndefined()
+    expect(await latestGame(harness.db, 'G1', 'rps')).toMatchObject({
+      status: 'finished', result: 'complete', version: 4,
+    })
+  })
+
+  it('猜拳按钮拒绝损坏载荷、错误 slot 与错误游戏类型', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const { game } = await startJoinedRpsPvp(config)
+    const malformed: Array<[string, string]> = [
+      ['rps_join', 'bad-payload'],
+      ['rps_join', 'rps:not-uuid:join'],
+      ['rps_join', `rps:${game.game_id}:join:extra`],
+      ['rps_p1_rock', `rps:${game.game_id}:p2:rock`],
+      ['rps_rock', rpsPayload(game.game_id, 'pve', 'rock')],
+      ['rps_p1_rock', `bj:${game.game_id}:p1:rock`],
+      ['rps_p1_rock', `${rpsPayload(game.game_id, 'p1', 'rock')}:extra`],
+    ]
+    for (const [buttonId, data] of malformed) {
+      const result = await runButton(plugin, buttonId, data, { session: session(), ctx: options(config) })
+      expect(result.code).toBe(1)
+      expect(result.session.replies).toHaveLength(0)
+      expect(result.session.sent).toHaveLength(0)
+    }
+
+    const blackjack = await startBlackjack(
+      harness.db,
+      config,
+      { groupId: 'G2', userId: 'U1', userName: '测试玩家' },
+      Date.now(),
+      nonNaturalRandom(),
+    )
+    expect(blackjack.ok).toBe(true)
+    if (!blackjack.ok) throw new Error('测试 21 点未开始')
+    const wrongType = await runButton(
+      plugin,
+      'rps_rock',
+      rpsPayload(blackjack.game.game_id, 'pve', 'rock'),
+      { session: { ...session(), targetId: 'G2' }, ctx: options(config) },
+    )
+    expect(wrongType.code).toBe(1)
+    expect(wrongType.session.replies).toHaveLength(0)
+    expect(wrongType.session.sent).toHaveLength(0)
+    expect(await activeRpsGame()).toMatchObject({ version: 2 })
+  })
+
+  it('猜拳按钮拒绝跨群、越权、私聊与抢占对方 slot', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const { game } = await startJoinedRpsPvp(config)
+    const data = rpsPayload(game.game_id, 'p1', 'rock')
+
+    const crossGroup = await runButton(plugin, 'rps_p1_rock', data, {
+      session: { ...session(), targetId: 'G2' },
+      ctx: options(config),
+    })
+    expect(crossGroup.code).toBe(4)
+
+    const outsider = await runButton(plugin, 'rps_p1_rock', data, {
+      session: session('U3', '旁观者'),
+      ctx: options(config),
+    })
+    expect(outsider.code).toBe(4)
+
+    const direct = await runButton(plugin, 'rps_p1_rock', data, {
+      session: { scene: 'c2c', targetId: 'U1', userId: 'U1', userName: '测试玩家' },
+      ctx: options(config),
+    })
+    expect(direct.code).toBe(4)
+
+    const wrongSide = await runButton(plugin, 'rps_p2_rock', rpsPayload(game.game_id, 'p2', 'rock'), {
+      session: session(),
+      ctx: options(config),
+    })
+    expect(wrongSide.code).toBe(4)
+
+    for (const result of [crossGroup, outsider, direct, wrongSide]) {
+      expect(result.session.replies).toHaveLength(0)
+      expect(result.session.sent).toHaveLength(0)
+    }
+    expect(await activeRpsGame()).toMatchObject({ version: 2 })
+  })
+
+  it('猜拳重复、旧加入与终局旧按钮静默返回终局 ACK', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const { game } = await startJoinedRpsPvp(config)
+    const firstData = rpsPayload(game.game_id, 'p1', 'rock')
+    const first = await runButton(plugin, 'rps_p1_rock', firstData, {
+      session: session(),
+      ctx: options(config),
+    })
+    expect(first.code).toBeUndefined()
+    expect(first.session.replies).toHaveLength(0)
+
+    const repeated = await runButton(plugin, 'rps_p1_rock', firstData, {
+      session: session(),
+      ctx: options(config),
+    })
+    expect(repeated.code).toBe(3)
+    expect(repeated.session.replies).toHaveLength(0)
+    expect(repeated.session.sent).toHaveLength(0)
+
+    const staleJoin = await runButton(plugin, 'rps_join', `rps:${game.game_id}:join`, {
+      session: session('U3', '迟到者'),
+      ctx: options(config),
+    })
+    expect(staleJoin.code).toBe(3)
+    expect(staleJoin.session.replies).toHaveLength(0)
+    expect(staleJoin.session.sent).toHaveLength(0)
+
+    const second = await runButton(plugin, 'rps_p2_paper', rpsPayload(game.game_id, 'p2', 'paper'), {
+      session: session('U2', '挑战者'),
+      ctx: options(config),
+    })
+    expect(second.code).toBeUndefined()
+    expect(second.session.replies).toHaveLength(1)
+
+    const oldChoice = await runButton(plugin, 'rps_p1_rock', firstData, {
+      session: session(),
+      ctx: options(config),
+    })
+    expect(oldChoice.code).toBe(3)
+    expect(oldChoice.session.replies).toHaveLength(0)
+    expect(oldChoice.session.sent).toHaveLength(0)
+    expect(await latestGame(harness.db, 'G1', 'rps')).toMatchObject({
+      status: 'finished', result: 'complete', version: 4,
+    })
+  })
+
+  it('猜拳状态与忙碌局按实际游戏类型渲染', async () => {
+    const config = { ...defaultConfig, chips_enabled: false }
+    const blackjack = await startBlackjack(
+      harness.db,
+      config,
+      { groupId: 'G1', userId: 'U1', userName: '测试玩家' },
+      Date.now(),
+      nonNaturalRandom(),
+    )
+    expect(blackjack.ok).toBe(true)
+
+    const emptyRpsStatus = await runCommand(plugin, '猜拳 状态', '', { session: session(), ctx: options(config) })
+    expect(textOf(emptyRpsStatus.replies[0])).toContain('还没有猜拳记录')
+    expect(textOf(emptyRpsStatus.replies[0])).not.toContain('21点 · 进行中')
+
+    const rpsBusyOnBlackjack = await runCommand(plugin, '猜拳', '', {
+      session: session('U2', '挑战者'),
+      ctx: options(config),
+    })
+    expect(textOf(rpsBusyOnBlackjack.replies[0])).toContain('21点 · 进行中')
+    expect(await latestGame(harness.db, 'G1', 'rps')).toBeNull()
+
+    await runCommand(plugin, '猜拳', '', {
+      session: { ...session(), targetId: 'G2' },
+      ctx: options(config),
+    })
+    const rpsStatus = await runCommand(plugin, '猜拳 状态', '', {
+      session: { ...session('U2', '挑战者'), targetId: 'G2' },
+      ctx: options(config),
+    })
+    expect(textOf(rpsStatus.replies[0])).toContain('猜拳 · 人机对局')
+    expect(textOf(rpsStatus.replies[0])).toContain('仅双方参与者可以出拳')
+
+    const blackjackBusyOnRps = await runCommand(plugin, '21点', '', {
+      session: { ...session(), targetId: 'G2' },
+      ctx: options(config),
+    })
+    expect(textOf(blackjackBusyOnRps.replies[0])).toContain('猜拳 · 人机对局')
+    expect(textOf(blackjackBusyOnRps.replies[0])).toContain('你已加入这局猜拳')
+    expect(await latestGame(harness.db, 'G2', 'blackjack')).toBeNull()
+    expect(await activeRpsGame('G2')).toMatchObject({ status: 'playing' })
   })
 
   it('刮刮卡超时后自动刮完，旧操作静默返回终局 ACK', async () => {

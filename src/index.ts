@@ -4,6 +4,10 @@ import {
   blackjackButton,
   checkinCommand,
   helpCommand,
+  rpsButton,
+  rpsCommand,
+  rpsPkCommand,
+  rpsStatusCommand,
   scratchcardButton,
   scratchcardCommand,
   scratchcardStatusCommand,
@@ -12,13 +16,14 @@ import {
   walletCommand,
 } from './commands.js'
 import { expireAllBlackjack, initSchema } from './store.js'
+import { expireAllRps } from './rps-store.js'
 import { expireAllScratchcards } from './scratchcard-store.js'
 
 export default definePlugin<Config>({
   name: 'minigames',
   apiVersion: 2,
   displayName: '文字小游戏',
-  description: '群聊文字小游戏：21 点、3×3 刮刮卡与筹码系统，支持签到、下注和按钮操作',
+  description: '群聊文字小游戏：21 点、3×3 刮刮卡、1v1 猜拳与筹码系统，支持签到、下注和按钮操作',
   permissions: ['db', 'proactive'],
   configSchema,
   defaultConfig,
@@ -52,6 +57,22 @@ export default definePlugin<Config>({
       description: '查看本群当前或最近一张刮刮卡',
       handler: scratchcardStatusCommand,
     },
+    猜拳: {
+      aliases: ['rps'],
+      usage: '/猜拳 [石头|剪刀|布]',
+      description: '与机器人猜拳，也可直接指定选择',
+      handler: rpsCommand,
+    },
+    '猜拳 pk': {
+      aliases: ['rps pk', '猜拳pk'],
+      description: '开启 1v1 猜拳，等待群友加入',
+      handler: rpsPkCommand,
+    },
+    '猜拳 状态': {
+      aliases: ['rps 状态', 'rps status'],
+      description: '查看本群当前或最近一局猜拳',
+      handler: rpsStatusCommand,
+    },
     签到: {
       aliases: ['每日签到', 'checkin'],
       description: '领取签到筹码',
@@ -82,6 +103,16 @@ export default definePlugin<Config>({
     sc_cell_6: { dataPattern: '^sc:', handler: scratchcardButton },
     sc_cell_7: { dataPattern: '^sc:', handler: scratchcardButton },
     sc_cell_8: { dataPattern: '^sc:', handler: scratchcardButton },
+    rps_join: { dataPattern: '^rps:', handler: rpsButton },
+    rps_rock: { dataPattern: '^rps:', handler: rpsButton },
+    rps_paper: { dataPattern: '^rps:', handler: rpsButton },
+    rps_scissors: { dataPattern: '^rps:', handler: rpsButton },
+    rps_p1_rock: { dataPattern: '^rps:', handler: rpsButton },
+    rps_p1_paper: { dataPattern: '^rps:', handler: rpsButton },
+    rps_p1_scissors: { dataPattern: '^rps:', handler: rpsButton },
+    rps_p2_rock: { dataPattern: '^rps:', handler: rpsButton },
+    rps_p2_paper: { dataPattern: '^rps:', handler: rpsButton },
+    rps_p2_scissors: { dataPattern: '^rps:', handler: rpsButton },
   },
 
   cron: {
@@ -97,6 +128,13 @@ export default definePlugin<Config>({
       async handler({ ctx }) {
         const expired = await expireAllScratchcards(ctx.db, Date.now())
         if (expired > 0) ctx.logger.info('刮刮卡超时结算', { expired })
+      },
+    },
+    expire_rps: {
+      cron: '* * * * *',
+      async handler({ ctx }) {
+        const expired = await expireAllRps(ctx.db, Date.now())
+        if (expired > 0) ctx.logger.info('猜拳超时退款', { expired })
       },
     },
   },

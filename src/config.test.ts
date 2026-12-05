@@ -19,6 +19,9 @@ describe('minigames config', () => {
       scratchcard_cost: 10,
       scratchcard_timeout_seconds: 300,
       scratchcard_cooldown_seconds: 10,
+      rps_cost: 10,
+      rps_timeout_seconds: 120,
+      rps_cooldown_seconds: 10,
     })
 
     expect(
@@ -49,6 +52,9 @@ describe('minigames config', () => {
         scratchcard_cost: 1,
         scratchcard_timeout_seconds: 30,
         scratchcard_cooldown_seconds: 0,
+        rps_cost: 1,
+        rps_timeout_seconds: 30,
+        rps_cooldown_seconds: 0,
       }),
     ).toBeNull()
 
@@ -65,6 +71,9 @@ describe('minigames config', () => {
         scratchcard_cost: 1_000_000_000,
         scratchcard_timeout_seconds: 86_400,
         scratchcard_cooldown_seconds: 86_400,
+        rps_cost: 1_000_000_000,
+        rps_timeout_seconds: 86_400,
+        rps_cooldown_seconds: 86_400,
       }),
     ).toBeNull()
   })
@@ -87,6 +96,12 @@ describe('minigames config', () => {
     ['scratchcard_timeout_seconds', 86_401],
     ['scratchcard_cooldown_seconds', -1],
     ['scratchcard_cooldown_seconds', 86_401],
+    ['rps_cost', 0],
+    ['rps_cost', 1_000_000_001],
+    ['rps_timeout_seconds', 29],
+    ['rps_timeout_seconds', 86_401],
+    ['rps_cooldown_seconds', -1],
+    ['rps_cooldown_seconds', 86_401],
   ])('拒绝越界值 %s=%s', (key, value) => {
     expect(configProblem(configWith({ [key]: value }))).toContain('必须在')
   })
@@ -100,6 +115,9 @@ describe('minigames config', () => {
     expect(configProblem(configWith({ scratchcard_cooldown_seconds: 1.5 }))).toContain(
       '安全整数',
     )
+    expect(configProblem(configWith({ rps_cost: 1.5 }))).toContain('安全整数')
+    expect(configProblem(configWith({ rps_timeout_seconds: 1.5 }))).toContain('安全整数')
+    expect(configProblem(configWith({ rps_cooldown_seconds: 1.5 }))).toContain('安全整数')
     expect(configProblem(configWith({ blackjack_min_bet: undefined }))).toContain(
       '安全整数',
     )

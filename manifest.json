@@ -42,6 +42,30 @@
       "description": "查看本群当前或最近一张刮刮卡"
     },
     {
+      "name": "猜拳",
+      "aliases": [
+        "rps"
+      ],
+      "usage": "/猜拳 [石头|剪刀|布]",
+      "description": "与机器人猜拳，也可直接指定选择"
+    },
+    {
+      "name": "猜拳 pk",
+      "aliases": [
+        "rps pk",
+        "猜拳pk"
+      ],
+      "description": "开启 1v1 猜拳，等待群友加入"
+    },
+    {
+      "name": "猜拳 状态",
+      "aliases": [
+        "rps 状态",
+        "rps status"
+      ],
+      "description": "查看本群当前或最近一局猜拳"
+    },
+    {
       "name": "签到",
       "aliases": [
         "每日签到",
@@ -116,6 +140,46 @@
     {
       "id": "sc_cell_8",
       "dataPattern": "^sc:"
+    },
+    {
+      "id": "rps_join",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_rock",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_paper",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_scissors",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_p1_rock",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_p1_paper",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_p1_scissors",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_p2_rock",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_p2_paper",
+      "dataPattern": "^rps:"
+    },
+    {
+      "id": "rps_p2_scissors",
+      "dataPattern": "^rps:"
     }
   ],
   "cron": [
@@ -126,6 +190,10 @@
     {
       "name": "expire_scratchcard",
       "cron": "* * * * *"
+    },
+    {
+      "name": "expire_rps",
+      "cron": "* * * * *"
     }
   ],
   "routes": [],
@@ -133,7 +201,7 @@
   "services": [],
   "durableObjects": [],
   "displayName": "文字小游戏",
-  "description": "群聊文字小游戏：21 点、3×3 刮刮卡与筹码系统，支持签到、下注和按钮操作",
+  "description": "群聊文字小游戏：21 点、3×3 刮刮卡、1v1 猜拳与筹码系统，支持签到、下注和按钮操作",
   "configSchema": {
     "type": "object",
     "properties": {
@@ -222,6 +290,30 @@
         "default": 10,
         "minimum": 0,
         "maximum": 86400
+      },
+      "rps_cost": {
+        "type": "integer",
+        "title": "猜拳固定赌注",
+        "description": "每局猜拳双方各自投入的筹码数，关闭筹码系统时免费。",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 1000000000
+      },
+      "rps_timeout_seconds": {
+        "type": "integer",
+        "title": "猜拳对局超时（秒）",
+        "description": "猜拳从创建到结算的最长时间，超时全额退还已扣筹码。",
+        "default": 120,
+        "minimum": 30,
+        "maximum": 86400
+      },
+      "rps_cooldown_seconds": {
+        "type": "integer",
+        "title": "猜拳局间冷却（秒）",
+        "description": "猜拳专属的局间冷却秒数，按每局开局时的快照计算。",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 86400
       }
     }
   },
@@ -236,6 +328,9 @@
     "blackjack_cooldown_seconds": 10,
     "scratchcard_cost": 10,
     "scratchcard_timeout_seconds": 300,
-    "scratchcard_cooldown_seconds": 10
+    "scratchcard_cooldown_seconds": 10,
+    "rps_cost": 10,
+    "rps_timeout_seconds": 120,
+    "rps_cooldown_seconds": 10
   }
 }

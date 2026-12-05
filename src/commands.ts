@@ -18,12 +18,14 @@ import {
   type StartResult,
 } from './store.js'
 import { expireActiveGame } from './game-lifecycle.js'
+import { parseRpsChoice, type RpsChoice } from './rps.js'
+import { chooseRps, joinRps, startRpsPve, startRpsPvp } from './rps-store.js'
 import {
   revealScratchcard,
   startScratchcard,
 } from './scratchcard-store.js'
 import { checkIn, getBalance, getLastCheckin } from './chips.js'
-import { renderBlackjack, renderHelp, renderScratchcard, type RenderOptions } from './render.js'
+import { renderBlackjack, renderHelp, renderRps, renderScratchcard, type RenderOptions } from './render.js'
 
 const GROUP_ONLY = '这个游戏只能在群里使用。'
 const GAME_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -76,7 +78,7 @@ function startProblem(
 ): string {
   switch (reason) {
     case 'busy':
-      return '本群已经有一局游戏正在进行，请先等它结束，或用 /21点 状态、/刮刮卡 状态 查看。'
+      return '本群已经有一局游戏正在进行，请先等它结束，或用 /21点 状态、/刮刮卡 状态、/猜拳 状态 查看。'
     case 'cooldown':
       return `本群局间冷却中，请等待 ${formatWait(retryAfterMs ?? 0)} 后再开下一局。`
     case 'insufficient':
@@ -91,9 +93,14 @@ function startProblem(
 }
 
 function renderActiveGame(game: Game, options: RenderOptions): OutgoingMessage {
-  return game.game_type === 'scratchcard'
-    ? renderScratchcard(game, options)
-    : renderBlackjack(game, options)
+  switch (game.game_type) {
+    case 'blackjack':
+      return renderBlackjack(game, options)
+    case 'scratchcard':
+      return renderScratchcard(game, options)
+    case 'rps':
+      return renderRps(game, options)
+  }
 }
 
 async function renderBusyGame(
@@ -105,6 +112,28 @@ async function renderBusyGame(
   const { session, ctx } = input
   const latestBalance = balance ?? await getBalance(ctx.db, session.targetId, session.userId)
   const isOwner = game.user_id === session.userId
+
+  if (game.game_type === 'rps') {
+    const participant = game.state.players.some((player) => player.id === session.userId)
+    const canJoin = game.state.phase === 'waiting_accept' && !isOwner
+    const note = game.state.phase === 'waiting_accept'
+      ? isOwner
+        ? '你已开启猜拳 PK，等待其他群友加入。'
+        : '本群猜拳 PK 正在等待挑战者，点击加入即可参战。'
+      : participant
+        ? '你已加入这局猜拳。'
+        : '本局猜拳正在进行，仅双方参与者可以出拳。'
+    return renderRps(game, {
+      now,
+      balance: latestBalance,
+      interactive: game.status === 'playing' && (participant || canJoin),
+      viewerUserId: session.userId,
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      showProgress: true,
+      note,
+    })
+  }
+
   return renderActiveGame(game, {
     now,
     balance: latestBalance,
@@ -194,6 +223,123 @@ export function scratchcardCommand(input: CommandInput<Config>): Promise<Outgoin
       interactive: result.game.status === 'playing',
       chipsCurrentlyEnabled: ctx.config.chips_enabled,
       showProgress: false,
+    })
+  })
+}
+
+export function rpsCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const problem = configProblem(ctx.config)
+    if (problem) return `⚙️ ${problem}`
+
+    const now = Date.now()
+    const groupId = session.targetId
+    await expireActiveGame(ctx.db, groupId, now)
+    const active = await getActiveGame(ctx.db, groupId)
+    if (active) return renderBusyGame(input, active, now)
+
+    const text = input.argText.trim()
+    const choice = text ? parseRpsChoice(text) ?? undefined : undefined
+    if (text && !choice) return '用法：/猜拳 [石头|剪刀|布]，或 /猜拳 pk 开启 1v1。'
+
+    const result = await startRpsPve(
+      ctx.db,
+      ctx.config,
+      { groupId, userId: session.userId, userName: session.userName },
+      now,
+      choice,
+    )
+    if (!result.ok) {
+      if (result.reason === 'busy' && result.game) {
+        return renderBusyGame(input, result.game, now, result.balance)
+      }
+      return startProblem(
+        result.reason,
+        'balance' in result ? result.balance : undefined,
+        'retryAfterMs' in result ? result.retryAfterMs : undefined,
+      )
+    }
+
+    return renderRps(result.game, {
+      now,
+      balance: result.balance,
+      interactive: result.game.status === 'playing',
+      viewerUserId: session.userId,
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      showProgress: false,
+    })
+  })
+}
+
+export function rpsPkCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const problem = configProblem(ctx.config)
+    if (problem) return `⚙️ ${problem}`
+    if (input.argText.trim()) return '用法：/猜拳 pk，不带其他参数。'
+
+    const now = Date.now()
+    const groupId = session.targetId
+    await expireActiveGame(ctx.db, groupId, now)
+    const active = await getActiveGame(ctx.db, groupId)
+    if (active) return renderBusyGame(input, active, now)
+
+    const result = await startRpsPvp(
+      ctx.db,
+      ctx.config,
+      { groupId, userId: session.userId, userName: session.userName },
+      now,
+    )
+    if (!result.ok) {
+      if (result.reason === 'busy' && result.game) {
+        return renderBusyGame(input, result.game, now, result.balance)
+      }
+      return startProblem(
+        result.reason,
+        'balance' in result ? result.balance : undefined,
+        'retryAfterMs' in result ? result.retryAfterMs : undefined,
+      )
+    }
+
+    return renderRps(result.game, {
+      now,
+      balance: result.balance,
+      interactive: true,
+      viewerUserId: session.userId,
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      showProgress: false,
+    })
+  })
+}
+
+export function rpsStatusCommand(input: CommandInput<Config>): Promise<OutgoingMessage> {
+  return inGroup(input, async ({ session, ctx }) => {
+    const now = Date.now()
+    const groupId = session.targetId
+    await expireActiveGame(ctx.db, groupId, now)
+    const game = (await getActiveGame(ctx.db, groupId, 'rps')) ?? (await latestGame(ctx.db, groupId, 'rps'))
+    if (!game) return '本群还没有猜拳记录。发 /猜拳 开始人机对局，或 /猜拳 pk 开启 1v1。'
+    if (game.game_type !== 'rps') return '本群还没有猜拳记录。'
+
+    const balance = await getBalance(ctx.db, groupId, session.userId)
+    const participant = game.state.players.some((player) => player.id === session.userId)
+    const canJoin = game.state.phase === 'waiting_accept' && game.user_id !== session.userId
+    const note = game.status !== 'playing'
+      ? undefined
+      : game.state.phase === 'waiting_accept'
+        ? game.user_id === session.userId
+          ? '等待其他群友加入。'
+          : '点击加入按钮即可参加这局 PK。'
+        : participant
+          ? '选择后即锁定，双方出完后统一结算。'
+          : '仅双方参与者可以出拳。'
+    return renderRps(game, {
+      now,
+      balance,
+      interactive: game.status === 'playing',
+      viewerUserId: session.userId,
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      showProgress: true,
+      note,
     })
   })
 }
@@ -357,6 +503,29 @@ function parseScratchcardButtonPayload(
   return { gameId, cellIndex }
 }
 
+type RpsButtonPayload =
+  | { kind: 'join'; gameId: string }
+  | { kind: 'choice'; gameId: string; slot: 'pve' | 'p1' | 'p2'; choice: RpsChoice }
+
+function parseRpsButtonPayload(buttonId: string, data: string): RpsButtonPayload | undefined {
+  if (data.length > 64) return undefined
+  const parts = data.split(':')
+  if (parts.length < 3 || parts[0] !== 'rps') return undefined
+  const gameId = parts[1] ?? ''
+  if (!GAME_ID_PATTERN.test(gameId)) return undefined
+
+  if (buttonId === 'rps_join') {
+    return parts.length === 3 && parts[2] === 'join' ? { kind: 'join', gameId } : undefined
+  }
+
+  const match = /^rps_(?:(p1|p2)_)?(rock|paper|scissors)$/.exec(buttonId)
+  if (!match || parts.length !== 4) return undefined
+  const slot = (match[1] ?? 'pve') as 'pve' | 'p1' | 'p2'
+  const choice = match[2] as RpsChoice
+  if (parts[2] !== slot || parts[3] !== choice) return undefined
+  return { kind: 'choice', gameId, slot, choice }
+}
+
 async function sendButtonMessage(
   input: ButtonInput<Config>,
   message: OutgoingMessage,
@@ -494,6 +663,99 @@ export async function scratchcardButton(input: ButtonInput<Config>): Promise<Out
     }
     if (result.game.status === 'finished') return 3
     return result.stale ? 2 : undefined
+  } catch (error) {
+    ctxLoggerError(input.ctx, error)
+    return 1
+  }
+}
+
+export async function rpsButton(input: ButtonInput<Config>): Promise<OutgoingMessage | number | undefined> {
+  if (input.session.scene !== 'group') return 4
+  const payload = parseRpsButtonPayload(input.buttonId, input.buttonData)
+  if (!payload) return 1
+
+  try {
+    const { session, ctx } = input
+    const now = Date.now()
+    const game = await getGame(ctx.db, payload.gameId)
+    if (!game || game.game_type !== 'rps') return 1
+    if (game.group_id !== session.targetId) return 4
+    if (game.status === 'finished') return 3
+
+    if (payload.kind === 'join') {
+      if (game.state.mode !== 'pvp' || game.state.phase !== 'waiting_accept') return 3
+      const result = await joinRps(ctx.db, {
+        groupId: session.targetId,
+        userId: session.userId,
+        userName: session.userName,
+        gameId: game.game_id,
+      }, now)
+      if (!result.ok) {
+        switch (result.reason) {
+          case 'not_found':
+            return 1
+          case 'forbidden':
+            return 3
+          case 'self':
+            return 4
+          case 'insufficient':
+            return `筹码不足：当前余额 ${result.balance ?? 0}，无法加入猜拳 PK。`
+          case 'expired':
+          case 'already_joined':
+          case 'finished':
+            return 3
+          case 'conflict':
+            return 2
+        }
+      }
+      await sendButtonMessage(input, renderRps(result.game, {
+        now,
+        balance: result.balance,
+        interactive: true,
+        viewerUserId: session.userId,
+        chipsCurrentlyEnabled: ctx.config.chips_enabled,
+        showProgress: true,
+        note: '双方已就位，请分别选择；出拳后不会提前展示。',
+      }))
+      return undefined
+    }
+
+    const expectedSlot = game.state.mode === 'pve' ? 'pve' : payload.slot
+    if (payload.slot !== expectedSlot || (game.state.mode === 'pve' && payload.slot !== 'pve')) return 1
+    if (game.state.mode === 'pvp' && payload.slot === 'pve') return 1
+    const expectedPlayerIndex = payload.slot === 'p2' ? 1 : 0
+    if (game.state.players[expectedPlayerIndex]?.id !== session.userId) return 4
+
+    const result = await chooseRps(ctx.db, {
+      groupId: session.targetId,
+      userId: session.userId,
+      gameId: game.game_id,
+      choice: payload.choice,
+    }, now)
+    if (!result.ok) {
+      switch (result.reason) {
+        case 'not_found':
+          return 1
+        case 'forbidden':
+          return 4
+        case 'expired':
+        case 'already_chosen':
+        case 'finished':
+          return 3
+        case 'conflict':
+          return 2
+      }
+    }
+
+    if (!result.completed) return undefined
+    return renderRps(result.game, {
+      now,
+      balance: result.balance,
+      interactive: false,
+      viewerUserId: session.userId,
+      chipsCurrentlyEnabled: ctx.config.chips_enabled,
+      showProgress: true,
+    })
   } catch (error) {
     ctxLoggerError(input.ctx, error)
     return 1

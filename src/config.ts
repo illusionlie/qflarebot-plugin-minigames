@@ -10,6 +10,9 @@ export interface Config {
   scratchcard_cost: number
   scratchcard_timeout_seconds: number
   scratchcard_cooldown_seconds: number
+  rps_cost: number
+  rps_timeout_seconds: number
+  rps_cooldown_seconds: number
 }
 
 function integerProperty(
@@ -100,6 +103,27 @@ const numericProperties = {
     0,
     86_400,
   ),
+  rps_cost: integerProperty(
+    '猜拳固定赌注',
+    '每局猜拳双方各自投入的筹码数，关闭筹码系统时免费。',
+    10,
+    1,
+    1_000_000_000,
+  ),
+  rps_timeout_seconds: integerProperty(
+    '猜拳对局超时（秒）',
+    '猜拳从创建到结算的最长时间，超时全额退还已扣筹码。',
+    120,
+    30,
+    86_400,
+  ),
+  rps_cooldown_seconds: integerProperty(
+    '猜拳局间冷却（秒）',
+    '猜拳专属的局间冷却秒数，按每局开局时的快照计算。',
+    10,
+    0,
+    86_400,
+  ),
 } as const
 
 export const configSchema = {
@@ -127,6 +151,9 @@ export const defaultConfig: Config = {
   scratchcard_cost: configSchema.properties.scratchcard_cost.default,
   scratchcard_timeout_seconds: configSchema.properties.scratchcard_timeout_seconds.default,
   scratchcard_cooldown_seconds: configSchema.properties.scratchcard_cooldown_seconds.default,
+  rps_cost: configSchema.properties.rps_cost.default,
+  rps_timeout_seconds: configSchema.properties.rps_timeout_seconds.default,
+  rps_cooldown_seconds: configSchema.properties.rps_cooldown_seconds.default,
 }
 
 type NumericConfigKey = keyof typeof numericProperties

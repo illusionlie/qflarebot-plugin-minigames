@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import type { Card } from './cards.js'
 import { defaultConfig } from './config.js'
-import { escapeMarkdown, renderBlackjack, renderHelp, renderScratchcard } from './render.js'
-import type { BlackjackGame, ScratchGame } from './store.js'
+import { escapeMarkdown, renderBlackjack, renderHelp, renderRps, renderScratchcard } from './render.js'
+import type { BlackjackGame, RpsGame, ScratchGame } from './store.js'
+import type { RpsState } from './rps.js'
 
 const NOW = 1_700_000_000_000
 const GAME_ID = '12345678-1234-1234-1234-123456789abc'
@@ -73,6 +74,57 @@ function makeScratchcard(overrides: Partial<ScratchGame> = {}): ScratchGame {
     },
     ...overrides,
   }
+}
+
+function makeRpsGame(overrides: Partial<RpsGame> = {}): RpsGame {
+  return {
+    game_id: GAME_ID,
+    group_id: 'G1',
+    user_id: 'U1',
+    user_name: '测试玩家',
+    game_type: 'rps',
+    status: 'playing',
+    version: 2,
+    bet: 10,
+    chips_enabled: true,
+    extra_charged: false,
+    timeout_seconds: 120,
+    cooldown_seconds: 10,
+    result: null,
+    payout: 0,
+    created_at: NOW - 60_000,
+    updated_at: NOW - 10_000,
+    expires_at: NOW + 110_000,
+    finished_at: null,
+    state: {
+      mode: 'pve',
+      phase: 'waiting_choices',
+      players: [{ id: 'U1', name: '测试玩家', choice: null, payout: 0 }],
+      botChoice: null,
+      winnerId: null,
+    },
+    ...overrides,
+  }
+}
+
+function makeRpsPvpGame(
+  overrides: Partial<RpsGame> = {},
+  stateOverrides: Partial<RpsState> = {},
+): RpsGame {
+  return makeRpsGame({
+    ...overrides,
+    state: {
+      mode: 'pvp',
+      phase: 'waiting_choices',
+      players: [
+        { id: 'U1', name: '测试玩家', choice: null, payout: 0 },
+        { id: 'U2', name: '挑战者', choice: null, payout: 0 },
+      ],
+      botChoice: null,
+      winnerId: null,
+      ...stateOverrides,
+    },
+  })
 }
 
 describe('renderBlackjack', () => {
@@ -345,6 +397,160 @@ describe('renderScratchcard', () => {
   })
 })
 
+describe('renderRps', () => {
+  it('人机进行中返回三个按钮，ID、载荷与权限只指向玩家', () => {
+    const message = renderRps(makeRpsGame(), {
+      now: NOW,
+      balance: 990,
+      interactive: true,
+      viewerUserId: 'U1',
+    })
+    expect(typeof message).not.toBe('string')
+    if (typeof message === 'string') return
+
+    expect(message.text).toContain('猜拳 · 人机对局')
+    expect(message.markdown?.content).toContain('## ✊ 猜拳 · 人机对局')
+    const rows = message.keyboard?.content?.rows ?? []
+    expect(rows).toHaveLength(1)
+    const buttons = rows[0]?.buttons ?? []
+    expect(buttons.map((item) => item.id)).toEqual(['rps_rock', 'rps_paper', 'rps_scissors'])
+    const choices = ['rock', 'paper', 'scissors'] as const
+    buttons.forEach((item, index) => {
+      expect(item.action.data).toBe(`rps:${GAME_ID}:pve:${choices[index]}`)
+      expect(item.action.permission).toEqual({ type: 0, specify_user_ids: ['U1'] })
+      expect(item.render_data.visited_label).toBe('已出拳')
+      expect(item.group_id).toBeUndefined()
+    })
+  })
+
+  it('PK 等待阶段对 owner 隐藏加入按钮，对其他群友展示全员可点的 rps_join', () => {
+    const game = makeRpsPvpGame({}, { phase: 'waiting_accept' })
+    const owner = renderRps(game, { now: NOW, interactive: true, viewerUserId: 'U1' })
+    expect(typeof owner).not.toBe('string')
+    if (typeof owner === 'string') return
+    expect(owner.text).toContain('猜拳 PK · 等待挑战者')
+    expect(owner.keyboard).toBeUndefined()
+
+    const other = renderRps(game, { now: NOW, interactive: true, viewerUserId: 'U2' })
+    expect(typeof other).not.toBe('string')
+    if (typeof other === 'string') return
+    const rows = other.keyboard?.content?.rows ?? []
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.buttons.map((item) => item.id)).toEqual(['rps_join'])
+    expect(rows[0]?.buttons[0]?.action).toMatchObject({
+      type: 1,
+      data: `rps:${GAME_ID}:join`,
+      permission: { type: 2 },
+    })
+  })
+
+  it('PK 出拳阶段有上下两区共 6 个唯一按钮，权限分别指向双方', () => {
+    const message = renderRps(makeRpsPvpGame(), {
+      now: NOW,
+      interactive: true,
+      viewerUserId: 'U1',
+    })
+    expect(typeof message).not.toBe('string')
+    if (typeof message === 'string') return
+
+    const visibleText = `${message.text}\n${message.markdown?.content ?? ''}`
+    expect(visibleText).toContain('上方 · 测试玩家')
+    expect(visibleText).toContain('下方 · 挑战者')
+    const rows = message.keyboard?.content?.rows ?? []
+    expect(rows.map((row) => row.buttons.length)).toEqual([3, 3])
+    const buttons = rows.flatMap((row) => row.buttons)
+    expect(buttons.map((item) => item.id)).toEqual([
+      'rps_p1_rock', 'rps_p1_paper', 'rps_p1_scissors',
+      'rps_p2_rock', 'rps_p2_paper', 'rps_p2_scissors',
+    ])
+    expect(new Set(buttons.map((item) => item.id)).size).toBe(6)
+    rows.forEach((row, rowIndex) => {
+      const slot = rowIndex === 0 ? 'p1' : 'p2'
+      const userId = rowIndex === 0 ? 'U1' : 'U2'
+      const choices = ['rock', 'paper', 'scissors'] as const
+      row.buttons.forEach((item, choiceIndex) => {
+        expect(item.action.data).toBe(`rps:${GAME_ID}:${slot}:${choices[choiceIndex]}`)
+        expect(item.action.permission).toEqual({ type: 0, specify_user_ids: [userId] })
+      })
+    })
+  })
+
+  it('进行中不泄露已选手势，结算后展示双方手势并移除键盘', () => {
+    const playing = makeRpsPvpGame({}, {
+      players: [
+        { id: 'U1', name: '测试玩家', choice: 'rock', payout: 0 },
+        { id: 'U2', name: '挑战者', choice: null, payout: 0 },
+      ],
+    })
+    const pending = renderRps(playing, { now: NOW, interactive: true, viewerUserId: 'U1' })
+    expect(typeof pending).not.toBe('string')
+    if (typeof pending === 'string') return
+    const pendingText = `${pending.text}\n${pending.markdown?.content ?? ''}`
+    expect(pendingText).toContain('已出拳')
+    expect(pendingText).toContain('未出拳')
+    expect(pendingText).not.toContain('✊ 石头')
+    expect(pendingText).not.toContain('石头')
+    expect(pending.keyboard?.content?.rows.map((row) => row.buttons.map((item) => item.id))).toEqual([
+      ['rps_p2_rock', 'rps_p2_paper', 'rps_p2_scissors'],
+    ])
+
+    const finished = makeRpsPvpGame({
+      status: 'finished',
+      result: 'complete',
+      version: 4,
+      payout: 20,
+      finished_at: NOW,
+    }, {
+      phase: 'finished',
+      players: [
+        { id: 'U1', name: '测试玩家', choice: 'rock', payout: 0 },
+        { id: 'U2', name: '挑战者', choice: 'paper', payout: 20 },
+      ],
+      winnerId: 'U2',
+    })
+    const settlement = renderRps(finished, { now: NOW, interactive: true, viewerUserId: 'U1' })
+    expect(typeof settlement).not.toBe('string')
+    if (typeof settlement === 'string') return
+    const settledText = `${settlement.text}\n${settlement.markdown?.content ?? ''}`
+    expect(settledText).toContain('猜拳 · 结算')
+    expect(settledText).toContain('✊ 石头')
+    expect(settledText).toContain('✋ 布')
+    expect(settledText).toContain('挑战者 获胜')
+    expect(settlement.keyboard).toBeUndefined()
+  })
+
+  it('各阶段都显式返回 markdown.content 与无 Markdown 标记的 text', () => {
+    const games = [
+      makeRpsGame(),
+      makeRpsPvpGame({}, { phase: 'waiting_accept' }),
+      makeRpsPvpGame({
+        status: 'finished',
+        result: 'complete',
+        payout: 20,
+        finished_at: NOW,
+      }, {
+        phase: 'finished',
+        players: [
+          { id: 'U1', name: '测试玩家', choice: 'rock', payout: 0 },
+          { id: 'U2', name: '挑战者', choice: 'paper', payout: 20 },
+        ],
+        winnerId: 'U2',
+      }),
+    ]
+    for (const game of games) {
+      const message = renderRps(game, { now: NOW, interactive: true, viewerUserId: 'U1' })
+      expect(typeof message).not.toBe('string')
+      if (typeof message === 'string') continue
+      expect(typeof message.markdown?.content).toBe('string')
+      expect(message.markdown?.content).not.toBe('')
+      expect(message.markdown?.content).toContain('## ✊ 猜拳')
+      expect(typeof message.text).toBe('string')
+      expect(message.text).toContain('猜拳')
+      expect(message.text).not.toMatch(/[*#`]/)
+    }
+  })
+})
+
 describe('renderHelp', () => {
   it('分别显示 21 点与刮刮卡的全群局间冷却', () => {
     const help = renderHelp({
@@ -366,6 +572,28 @@ describe('renderHelp', () => {
     expect(help).toContain('300 秒未操作自动刮完')
     expect(help).toContain('逐格点击静默更新，9 格全部完成后统一结算')
     expect(help).toContain('与 21 点共享全群活跃局')
+  })
+
+  it('显示猜拳命令、PK 规则、隐藏选择与超时退款规则', () => {
+    const help = renderHelp({
+      ...defaultConfig,
+      rps_cost: 15,
+      rps_timeout_seconds: 90,
+      rps_cooldown_seconds: 12,
+    })
+    expect(help).toContain('/猜拳 — 与机器人猜拳')
+    expect(help).toContain('/猜拳 石头|剪刀|布')
+    expect(help).toContain('/猜拳 pk')
+    expect(help).toContain('/猜拳 状态')
+    expect(help).toContain('猜拳规则：')
+    expect(help).toContain('石头胜剪刀，剪刀胜布，布胜石头；相同为平局')
+    expect(help).toContain('PK 由其他群友点击加入，双方分别出拳后统一结算')
+    expect(help).toContain('一方出拳即锁定，结算前不展示选择')
+    expect(help).toContain('超时全额退还已扣筹码')
+    expect(help).toContain('与 21 点、刮刮卡共享全群活跃局')
+    expect(help).toContain('单人固定 15 筹码')
+    expect(help).toContain('90 秒超时全额退款')
+    expect(help).toContain('猜拳局间冷却：12 秒（全群）')
   })
 
   it('关闭筹码时不显示成本或免费规则', () => {

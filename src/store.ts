@@ -12,6 +12,7 @@ import {
 import type { RandomSource } from './cards.js'
 import { configProblem, type Config } from './config.js'
 import { cooldownRemaining, gameStartGuard } from './game-guard.js'
+import type { RpsOutcome, RpsState } from './rps.js'
 import type { ScratchOutcome, ScratchState } from './scratchcard.js'
 import {
   betDebitStatement,
@@ -60,7 +61,15 @@ export type ScratchGame = Omit<GameColumns, 'result'> & {
   result: ScratchOutcome | null
 }
 
-export type Game = BlackjackGame | ScratchGame
+export type RpsGame = Omit<GameColumns, 'result'> & {
+  game_type: 'rps'
+  chips_enabled: boolean
+  extra_charged: boolean
+  state: RpsState
+  result: RpsOutcome | null
+}
+
+export type Game = BlackjackGame | ScratchGame | RpsGame
 
 export type StartResult<T extends Game = Game> =
   | { ok: true; game: T; balance: number }
@@ -121,6 +130,13 @@ export function toGame(row: GameRow): Game {
         game_type: 'scratchcard',
         state: JSON.parse(state_json) as ScratchState,
         result: result as ScratchOutcome | null,
+      }
+    case 'rps':
+      return {
+        ...common,
+        game_type: 'rps',
+        state: JSON.parse(state_json) as RpsState,
+        result: result as RpsOutcome | null,
       }
     default:
       throw new Error(`未知游戏类型: ${row.game_type}`)

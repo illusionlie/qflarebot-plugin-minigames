@@ -99,7 +99,7 @@ export async function checkIn(
 export function betDebitStatement(
   gameId: string,
   now: number,
-  gameType: 'blackjack' | 'scratchcard' = 'blackjack',
+  gameType: 'blackjack' | 'scratchcard' | 'rps' = 'blackjack',
   reason: string = `${gameType}:bet`,
 ): DBStatement {
   return {
@@ -277,6 +277,164 @@ export function scratchPrizeStatement(
       cell ? `$.cells[${cell.index}].revealed` : null,
       cell ? `$.cells[${cell.index}].prize` : null,
       cell?.prize ?? null,
+    ],
+  }
+}
+
+/** PK 加入者扣款；只读取仍处于 waiting_accept 的猜拳局，并在同一语句内检查余额。 */
+export function rpsJoinDebitStatement(
+  gameId: string,
+  expectedVersion: number,
+  opponentId: string,
+  debitRef: string,
+  now: number,
+): DBStatement {
+  return {
+    sql: `
+      INSERT INTO {chip_ledger} (group_id, user_id, ref_id, delta, reason, created_at)
+      SELECT group_id, ?, ?, -bet, 'rps:bet', ?
+      FROM {games}
+      WHERE game_id = ?
+        AND game_type = 'rps'
+        AND version = ?
+        AND status = 'playing'
+        AND chips_enabled = 1
+        AND json_extract(state_json, '$.phase') = 'waiting_accept'
+        AND COALESCE((
+          SELECT SUM(delta) FROM {chip_ledger}
+          WHERE group_id = {games}.group_id AND user_id = ?
+        ), 0) >= bet
+      ${LEDGER_CONFLICT}
+    `,
+    params: [
+      opponentId,
+      debitRef,
+      now,
+      gameId,
+      expectedVersion,
+      opponentId,
+    ],
+  }
+}
+
+/** 加入状态未成功推进时，退还同批次误扣的对手筹码。 */
+export function rpsJoinRefundStatement(
+  gameId: string,
+  expectedVersion: number,
+  newVersion: number,
+  opponentId: string,
+  debitRef: string,
+  now: number,
+): DBStatement {
+  return {
+    sql: `
+      INSERT INTO {chip_ledger} (group_id, user_id, ref_id, delta, reason, created_at)
+      SELECT group_id, ?, ?, bet, 'rps:refund', ?
+      FROM {games}
+      WHERE game_id = ?
+        AND game_type = 'rps'
+        AND chips_enabled = 1
+        AND EXISTS (
+          SELECT 1 FROM {chip_ledger}
+          WHERE group_id = {games}.group_id
+            AND user_id = ?
+            AND ref_id = ?
+            AND delta = -{games}.bet
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM {games} AS joined
+          WHERE joined.game_id = {games}.game_id
+            AND joined.version = ?
+            AND json_extract(joined.state_json, '$.players[1].id') = ?
+        )
+      ${LEDGER_CONFLICT}
+    `,
+    params: [
+      opponentId,
+      `rps:join-refund:${gameId}:${expectedVersion}:${opponentId}:${debitRef}`,
+      now,
+      gameId,
+      opponentId,
+      debitRef,
+      newVersion,
+      opponentId,
+    ],
+  }
+}
+
+/** 猜拳结算或超时退款；绑定最终版本、结果、总返还、玩家返还和实际扣款记录。 */
+export function rpsSettlementStatement(input: {
+  gameId: string
+  newVersion: number
+  expectedResult: 'complete' | 'timeout'
+  expectedTotalPayout: number
+  playerIndex: number
+  playerId: string
+  expectedPayout: number
+  debitRef: string
+  now: number
+}): DBStatement {
+  const {
+    gameId,
+    newVersion,
+    expectedResult,
+    expectedTotalPayout,
+    playerIndex,
+    playerId,
+    expectedPayout,
+    debitRef,
+    now,
+  } = input
+  if (!Number.isInteger(playerIndex) || playerIndex < 0 || playerIndex > 1) {
+    throw new Error('猜拳结算玩家序号无效')
+  }
+  if (!Number.isSafeInteger(expectedPayout) || expectedPayout <= 0) {
+    throw new Error('猜拳结算返还必须是正安全整数')
+  }
+  if (!Number.isSafeInteger(expectedTotalPayout) || expectedTotalPayout < expectedPayout) {
+    throw new Error('猜拳结算总返还无效')
+  }
+
+  const playerPath = `$.players[${playerIndex}]`
+  return {
+    sql: `
+      INSERT INTO {chip_ledger} (group_id, user_id, ref_id, delta, reason, created_at)
+      SELECT group_id, ?, ?, ?, ?, ?
+      FROM {games}
+      WHERE game_id = ?
+        AND game_type = 'rps'
+        AND version = ?
+        AND status = 'finished'
+        AND result IS ?
+        AND payout = ?
+        AND chips_enabled = 1
+        AND json_extract(state_json, '$.phase') = 'finished'
+        AND json_extract(state_json, ?) = ?
+        AND json_extract(state_json, ?) = ?
+        AND EXISTS (
+          SELECT 1 FROM {chip_ledger}
+          WHERE group_id = {games}.group_id
+            AND user_id = ?
+            AND ref_id = ?
+            AND delta = -{games}.bet
+        )
+    `,
+    params: [
+      playerId,
+      `rps:payout:${gameId}:${newVersion}:${playerIndex}`,
+      expectedPayout,
+      expectedResult === 'timeout' ? 'rps:refund' : 'rps:payout',
+      now,
+      gameId,
+      newVersion,
+      expectedResult,
+      expectedTotalPayout,
+      `${playerPath}.id`,
+      playerId,
+      `${playerPath}.payout`,
+      expectedPayout,
+      playerId,
+      debitRef,
     ],
   }
 }
