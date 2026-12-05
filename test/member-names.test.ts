@@ -42,4 +42,11 @@ describe('群成员昵称缓存', () => {
     expect(fallbackMemberName('member-openid-1234')).toBe('群友1234')
     expect(fallbackMemberName('ABCD')).toBe('群友ABCD')
   })
+
+  it('表缺失时懒创建并恢复昵称缓存', async () => {
+    const { db } = await setup()
+    await db.exec('DROP TABLE {member_names}')
+    await expect(cacheMemberName(db, 'G1', 'U1', '懒创建昵称', 1)).resolves.toBeUndefined()
+    expect(await getCachedMemberName(db, 'G1', 'U1')).toBe('懒创建昵称')
+  })
 })

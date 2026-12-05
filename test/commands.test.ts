@@ -164,6 +164,12 @@ describe('minigames commands and buttons', () => {
     expect(textOf(help.replies[0])).toContain('/签到')
   })
 
+  it('昵称缓存表缺失时命令仍正常执行', async () => {
+    await harness.db.exec('DROP TABLE {member_names}')
+    const result = await runCommand(plugin, '猜拳 状态', '', { session: session(), ctx: options() })
+    expect(textOf(result.replies[0])).toContain('还没有猜拳记录')
+  })
+
   it('牌局结束后命令提示全群局间冷却', async () => {
     const config = { ...defaultConfig, chips_enabled: false, blackjack_cooldown_seconds: 10 }
     const now = Date.now()
